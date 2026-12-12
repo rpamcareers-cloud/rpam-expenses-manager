@@ -18,7 +18,7 @@ jobs:
 
       - uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.24.5'
+          flutter-version: '3.27.4'
           channel: 'stable'
 
       - name: Create Flutter Project
@@ -36,21 +36,21 @@ jobs:
           publish_to: 'none'
           version: 1.0.0+1
           environment:
-            sdk: '>=3.2.0 <4.0.0'
+            sdk: '>=3.5.0 <4.0.0'
           dependencies:
             flutter:
               sdk: flutter
-            firebase_core: ^3.6.0
-            firebase_auth: ^5.3.1
-            cloud_firestore: ^5.4.4
+            firebase_core: ^3.10.0
+            firebase_auth: ^5.4.0
+            cloud_firestore: ^5.6.0
             image_picker: ^1.1.2
-            flutter_image_compress: ^2.3.0
+            flutter_image_compress: ^2.4.0
             http: ^1.2.2
-            path_provider: ^2.1.4
+            path_provider: ^2.1.5
             intl: ^0.19.0
             pdf: ^3.11.1
             excel: ^4.0.6
-            share_plus: ^10.0.2
+            share_plus: ^10.1.4
           flutter:
             uses-material-design: true
           EOF
@@ -117,10 +117,11 @@ jobs:
               open("android/app/build.gradle.kts", "w").write(b)
           '
 
-      - name: Build Release APK
+      - name: Analyze and Build Release APK
         working-directory: temp_app
         run: |
           flutter pub get
+          flutter analyze --no-fatal-infos --no-fatal-warnings
           flutter build apk --release
 
       - name: Upload APK
