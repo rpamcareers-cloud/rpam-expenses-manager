@@ -39,7 +39,6 @@ class RpamExpenseApp extends StatelessWidget {
   }
 }
 
-// ==================== AUTH GATE ====================
 class AuthGate extends StatelessWidget {
   const AuthGate({super.key});
 
@@ -75,7 +74,6 @@ class AuthGate extends StatelessWidget {
   }
 }
 
-// ==================== LOGIN SCREEN ====================
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
 
@@ -148,7 +146,6 @@ class _LoginScreenState extends State<LoginScreen> {
   }
 }
 
-// ==================== IMAGE COMPRESS + CLOUDINARY HELPER ====================
 Future<String?> compressAndUploadReceipt(File rawFile) async {
   final dir = await getTemporaryDirectory();
   final targetPath = '${dir.path}/rpam_receipt_${DateTime.now().millisecondsSinceEpoch}.jpg';
@@ -176,7 +173,6 @@ Future<String?> compressAndUploadReceipt(File rawFile) async {
   return null;
 }
 
-// ==================== EMPLOYEE SCREEN ====================
 class EmployeeHomeScreen extends StatefulWidget {
   final Map<String, dynamic> userData;
   const EmployeeHomeScreen({super.key, required this.userData});
@@ -247,7 +243,7 @@ class _EmployeeHomeScreenState extends State<EmployeeHomeScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: Text('${widget.userData['department']} -${widget.userData['name']}'),
+        title: Text('${widget.userData['department']} - ${widget.userData['name']}'),
         actions: [
           IconButton(icon: const Icon(Icons.logout), onPressed: () => FirebaseAuth.instance.signOut())
         ],
@@ -288,3 +284,659 @@ class _EmployeeHomeScreenState extends State<EmployeeHomeScreen> {
             StreamBuilder<QuerySnapshot>(
               stream: FirebaseFirestore.instance
                   .collection('expenses')
+                  .where('userId', isEqualTo: widget.userData['uid'])
+                  .snapshots(),
+              builder: (context, snap) {
+                if (!snap.hasData) return const CircularProgressIndicator();
+                final docs = snap.data!.docs;
+                return ListView.builder(
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  itemCount: docs.length,
+                  itemBuilder: (context, i) {
+                    final d = docs[i].data() as Map<String, dynamic>;
+                    return Card(
+                      child: ListTile(
+                        title: Text('${d['title']} - ₹${d['amount']}'),
+                        subtitle: Text('Status: ${d['status'].toString().toUpperCase()} | Paid: ₹${d['paidAmount']}'),
+                      ),
+                    );
+                  },
+                );
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class AdminHomeScreen extends StatefulWidget {
+  final Map<String, dynamic> adminData;
+  const AdminHomeScreen({super.key, required this.adminData});
+
+  @override
+  State<AdminHomeScreen> createState() => _AdminHomeScreenState();
+}
+
+class _AdminHomeScreenState extends State<AdminHomeScreen> {
+  int _tabIndex = 0;
+
+  @override
+  Widget build(BuildContext context) {
+    final pages = [
+      const AdminApprovalsAndDashboardTab(),
+      const AdminDepartmentsTab(),
+      const AdminUsersTab(),
+      const AdminReportsTab(),
+    ];
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('RPAM Expenses Manager (Admin)'),
+        actions: [
+          IconButton(icon: const Icon(Icons.logout), onPressed: () => FirebaseAuth.instance.signOut())
+        ],
+      ),
+      body: pages[_tabIndex],
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: _tabIndex,
+        onDestinationSelected: (i) => setState(() => _tabIndex = i),
+        destinations: const [
+          NavigationDestination(icon: Icon(Icons.dashboard), label: 'Approvals'),
+          NavigationDestination(icon: Icon(Icons.apartment), label: 'Departments'),
+          NavigationDestination(icon: Icon(Icons.people), label: 'Users'),
+          NavigationDestination(icon: Icon(Icons.picture_as_pdf), label: 'Reports'),
+        ],
+      ),
+    );
+  }
+}
+
+class AdminApprovalsAndDashboardTab extends StatelessWidget {
+  const AdminApprovalsAndDashboardTab({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return StreamBuilder<QuerySnapshot>(
+      stream: FirebaseFirestore.instance.collection('expenses').orderBy('createdAt', descending: true).snapshots(),
+      builder: (context, snap) {
+        if (!snap.hasData) return const Center(child: CircularProgressIndicator());
+        final docs = snap.data!.docs;
+
+        double todayTotal = 0;
+        final now = DateTime.now();
+        for (var doc in docs) {
+          final data = doc.data() as Map<String, dynamic>;
+          final ts = data['createdAt'] as Timestamp?;
+          if (ts != null) {
+            final dt = ts.toDate();
+            if (dt.year == now.year && dt.month == now.month && dt.day == now.day) {
+              todayTotal += ((data['amount'] ?? 0) as num).toDouble();
+            }
+          }
+        }
+
+        return Column(
+          children: [
+            Card(
+              margin: const EdgeInsets.all(12),
+              color: Colors.green.shade50,
+              child: ListTile(
+                title: const Text("Aaj Ka Total Kharcha (Today's Expense)", style: TextStyle(fontWeight: FontWeight.bold)),
+                trailing: Text('₹${todayTotal.toStringAsFixed(2)}',
+                    style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Colors.green)),
+              ),
+            ),
+            Expanded(
+              child: ListView.builder(
+                itemCount: docs.length,
+                itemBuilder: (context, i) {
+                  final doc = docs[i];
+                  final d = doc.data() as Map<String, dynamic>;
+                  return Card(
+                    margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                    child: Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('${d['title']} - ₹${d['amount']}', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+                          Text('By: ${d['userName']} (${d['department']})'),
+                          Text('Status: ${d['status']} | Paid: ₹${d['paidAmount']} (${d['paymentMode']})'),
+                          const SizedBox(height: 8),
+                          Row(
+                            children: [
+                              TextButton.icon(
+                                icon: const Icon(Icons.receipt),
+                                label: const Text('View Receipt'),
+                                onPressed: () => showDialog(
+                                  context: context,
+                                  builder: (_) => Dialog(child: Image.network(d['receiptUrl'].toString())),
+                                ),
+                              ),
+                              if (d['status'] == 'pending_admin') ...[
+                                ElevatedButton(
+                                  onPressed: () => doc.reference.update({'status': 'approved_admin'}),
+                                  child: const Text('Approve'),
+                                ),
+                                const SizedBox(width: 8),
+                                OutlinedButton(
+                                  onPressed: () => doc.reference.update({'status': 'rejected'}),
+                                  child: const Text('Reject'),
+                                ),
+                              ]
+                            ],
+                          )
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+class AdminDepartmentsTab extends StatefulWidget {
+  const AdminDepartmentsTab({super.key});
+
+  @override
+  State<AdminDepartmentsTab> createState() => _AdminDepartmentsTabState();
+}
+
+class _AdminDepartmentsTabState extends State<AdminDepartmentsTab> {
+  final _deptCtrl = TextEditingController();
+
+  Future<void> _addDepartment() async {
+    final name = _deptCtrl.text.trim();
+    if (name.isEmpty) return;
+    await FirebaseFirestore.instance.collection('departments').add({
+      'name': name,
+      'createdAt': FieldValue.serverTimestamp(),
+    });
+    _deptCtrl.clear();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _deptCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Naya Department Naam',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              ElevatedButton.icon(
+                onPressed: _addDepartment,
+                icon: const Icon(Icons.add),
+                label: const Text('Add'),
+              )
+            ],
+          ),
+          const SizedBox(height: 16),
+          Expanded(
+            child: StreamBuilder<QuerySnapshot>(
+              stream: FirebaseFirestore.instance.collection('departments').orderBy('name').snapshots(),
+              builder: (context, snap) {
+                if (!snap.hasData) return const Center(child: CircularProgressIndicator());
+                final docs = snap.data!.docs;
+                if (docs.isEmpty) return const Center(child: Text('Abhi koi department add nahi kiya gaya hai.'));
+                return ListView.builder(
+                  itemCount: docs.length,
+                  itemBuilder: (context, i) {
+                    final doc = docs[i];
+                    return Card(
+                      child: ListTile(
+                        leading: const Icon(Icons.business),
+                        title: Text(doc['name'].toString()),
+                        trailing: IconButton(
+                          icon: const Icon(Icons.delete, color: Colors.red),
+                          onPressed: () => doc.reference.delete(),
+                        ),
+                      ),
+                    );
+                  },
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class AdminUsersTab extends StatefulWidget {
+  const AdminUsersTab({super.key});
+
+  @override
+  State<AdminUsersTab> createState() => _AdminUsersTabState();
+}
+
+class _AdminUsersTabState extends State<AdminUsersTab> {
+  final _nameCtrl = TextEditingController();
+  final _emailCtrl = TextEditingController();
+  final _passCtrl = TextEditingController();
+  String? _selectedDept;
+  String _selectedRole = 'employee';
+  bool _creating = false;
+
+  Future<void> _createUser() async {
+    if (_nameCtrl.text.isEmpty || _emailCtrl.text.isEmpty || _passCtrl.text.length < 6 || _selectedDept == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Sabhi details aur min 6-digit password bharein')),
+      );
+      return;
+    }
+    setState(() => _creating = true);
+    FirebaseApp? tempApp;
+    try {
+      tempApp = await Firebase.initializeApp(name: 'TempCreate', options: Firebase.app().options);
+      final cred = await FirebaseAuth.instanceFor(app: tempApp).createUserWithEmailAndPassword(
+        email: _emailCtrl.text.trim(),
+        password: _passCtrl.text.trim(),
+      );
+      await FirebaseFirestore.instance.collection('users').doc(cred.user!.uid).set({
+        'uid': cred.user!.uid,
+        'name': _nameCtrl.text.trim(),
+        'email': _emailCtrl.text.trim(),
+        'department': _selectedDept,
+        'role': _selectedRole,
+      });
+      _nameCtrl.clear();
+      _emailCtrl.clear();
+      _passCtrl.clear();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Account Created Successfully!'), backgroundColor: Colors.green),
+        );
+      }
+    } catch (e) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Error: $e')));
+    } finally {
+      await tempApp?.delete();
+      if (mounted) setState(() => _creating = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text('Naya Employee / Accountant Banayein', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+          const SizedBox(height: 10),
+          TextField(controller: _nameCtrl, decoration: const InputDecoration(labelText: 'Full Name', border: OutlineInputBorder())),
+          const SizedBox(height: 10),
+          TextField(controller: _emailCtrl, decoration: const InputDecoration(labelText: 'Email ID', border: OutlineInputBorder())),
+          const SizedBox(height: 10),
+          TextField(controller: _passCtrl, decoration: const InputDecoration(labelText: 'Initial Password', border: OutlineInputBorder())),
+          const SizedBox(height: 10),
+          StreamBuilder<QuerySnapshot>(
+            stream: FirebaseFirestore.instance.collection('departments').orderBy('name').snapshots(),
+            builder: (context, snap) {
+              final depts = snap.data?.docs.map((d) => d['name'].toString()).toList() ?? [];
+              return DropdownButtonFormField<String>(
+                value: depts.contains(_selectedDept) ? _selectedDept : null,
+                decoration: const InputDecoration(labelText: 'Select Department', border: OutlineInputBorder()),
+                items: depts.map((d) => DropdownMenuItem(value: d, child: Text(d))).toList(),
+                onChanged: (v) => setState(() => _selectedDept = v),
+              );
+            },
+          ),
+          const SizedBox(height: 10),
+          DropdownButtonFormField<String>(
+            value: _selectedRole,
+            decoration: const InputDecoration(labelText: 'Role', border: OutlineInputBorder()),
+            items: const [
+              DropdownMenuItem(value: 'employee', child: Text('Normal Employee')),
+              DropdownMenuItem(value: 'accountant', child: Text('Accountant')),
+            ],
+            onChanged: (v) => setState(() => _selectedRole = v ?? 'employee'),
+          ),
+          const SizedBox(height: 12),
+          SizedBox(
+            width: double.infinity,
+            child: ElevatedButton(
+              onPressed: _creating ? null : _createUser,
+              child: _creating ? const CircularProgressIndicator() : const Text('Create User ID'),
+            ),
+          ),
+          const Divider(height: 30),
+          const Text('All Users (Password Reset Control)', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+          StreamBuilder<QuerySnapshot>(
+            stream: FirebaseFirestore.instance.collection('users').snapshots(),
+            builder: (context, snap) {
+              if (!snap.hasData) return const CircularProgressIndicator();
+              return ListView.builder(
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                itemCount: snap.data!.docs.length,
+                itemBuilder: (context, i) {
+                  final u = snap.data!.docs[i].data() as Map<String, dynamic>;
+                  return ListTile(
+                    title: Text('${u['name']} (${u['role']})'),
+                    subtitle: Text('${u['department']} | ${u['email']}'),
+                    trailing: TextButton(
+                      child: const Text('Reset Pass'),
+                      onPressed: () async {
+                        await FirebaseAuth.instance.sendPasswordResetEmail(email: u['email'].toString());
+                        if (context.mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text('Password reset link ${u['email']} par bhej diya gaya hai')),
+                          );
+                        }
+                      },
+                    ),
+                  );
+                },
+              );
+            },
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class AdminReportsTab extends StatefulWidget {
+  const AdminReportsTab({super.key});
+
+  @override
+  State<AdminReportsTab> createState() => _AdminReportsTabState();
+}
+
+class _AdminReportsTabState extends State<AdminReportsTab> {
+  String _filterType = 'All';
+  String _selectedDept = 'All';
+
+  Future<List>> _fetchFilteredExpenses() async {
+    final snap = await FirebaseFirestore.instance.collection('expenses').orderBy('createdAt', descending: true).get();
+    final now = DateTime.now();
+    return snap.docs.map((e) => e.data()).where((d) {
+      if (_selectedDept != 'All' && d['department'] != _selectedDept) return false;
+      final ts = d['createdAt'] as Timestamp?;
+      if (ts == null) return true;
+      final dt = ts.toDate();
+      if (_filterType == 'Today') {
+        return dt.year == now.year && dt.month == now.month && dt.day == now.day;
+      } else if (_filterType == 'Monthly') {
+        return dt.year == now.year && dt.month == now.month;
+      }
+      return true;
+    }).toList();
+  }
+
+  Future<void> _exportExcel() async {
+    final data = await _fetchFilteredExpenses();
+    var excel = xl.Excel.createExcel();
+    xl.Sheet sheet = excel['Expenses'];
+    sheet.appendRow([
+      xl.TextCellValue('Date'),
+      xl.TextCellValue('Department'),
+      xl.TextCellValue('Employee'),
+      xl.TextCellValue('Title'),
+      xl.TextCellValue('Claimed Amount'),
+      xl.TextCellValue('Paid Amount'),
+      xl.TextCellValue('Status'),
+    ]);
+
+    for (var d in data) {
+      final dt = (d['createdAt'] as Timestamp?)?.toDate() ?? DateTime.now();
+      sheet.appendRow([
+        xl.TextCellValue(DateFormat('dd-MM-yyyy').format(dt)),
+        xl.TextCellValue((d['department'] ?? '').toString()),
+        xl.TextCellValue((d['userName'] ?? '').toString()),
+        xl.TextCellValue((d['title'] ?? '').toString()),
+        xl.DoubleCellValue(((d['amount'] ?? 0) as num).toDouble()),
+        xl.DoubleCellValue(((d['paidAmount'] ?? 0) as num).toDouble()),
+        xl.TextCellValue((d['status'] ?? '').toString()),
+      ]);
+    }
+
+    final bytes = excel.encode();
+    if (bytes == null) return;
+    final dir = await getTemporaryDirectory();
+    final file = File('${dir.path}/RPAM_Expenses_Report.xlsx');
+    await file.writeAsBytes(bytes);
+    await Share.shareXFiles([XFile(file.path)], text: 'RPAM Expenses Manager - Excel Report');
+  }
+
+  Future<void> _exportPdf() async {
+    final data = await _fetchFilteredExpenses();
+    final pdf = pw.Document();
+    pdf.addPage(
+      pw.MultiPage(
+        build: (context) => [
+          pw.Header(level: 0, child: pw.Text('RPAM Expenses Manager - Report ($_filterType)')),
+          pw.TableHelper.fromTextArray(
+            headers: ['Date', 'Dept', 'Employee', 'Title', 'Amount', 'Paid', 'Status'],
+            data: data.map((d) {
+              final dt = (d['createdAt'] as Timestamp?)?.toDate() ?? DateTime.now();
+              return [
+                DateFormat('dd/MM/yy').format(dt),
+                (d['department'] ?? '').toString(),
+                (d['userName'] ?? '').toString(),
+                (d['title'] ?? '').toString(),
+                'Rs.${d['amount']}',
+                'Rs.${d['paidAmount']}',
+                (d['status'] ?? '').toString(),
+              ];
+            }).toList(),
+          ),
+        ],
+      ),
+    );
+    final dir = await getTemporaryDirectory();
+    final file = File('${dir.path}/RPAM_Expenses_Report.pdf');
+    await file.writeAsBytes(await pdf.save());
+    await Share.shareXFiles([XFile(file.path)], text: 'RPAM Expenses Manager - PDF Report');
+  }
+
+  Future<void> _exportCsv() async {
+    final data = await _fetchFilteredExpenses();
+    final buffer = StringBuffer('Date,Department,Employee,Title,Claimed,Paid,Status\n');
+    for (var d in data) {
+      final dt = (d['createdAt'] as Timestamp?)?.toDate() ?? DateTime.now();
+      buffer.writeln(
+          '${DateFormat('dd-MM-yyyy').format(dt)},"${d['department']}","${d['userName']}","${d['title']}",${d['amount']},${d['paidAmount']},${d['status']}');
+    }
+    final dir = await getTemporaryDirectory();
+    final file = File('${dir.path}/RPAM_Expenses_Report.csv');
+    await file.writeAsString(buffer.toString());
+    await Share.shareXFiles([XFile(file.path)], text: 'RPAM Expenses Manager - CSV Report');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        children: [
+          DropdownButtonFormField<String>(
+            value: _filterType,
+            decoration: const InputDecoration(labelText: 'Time Period', border: OutlineInputBorder()),
+            items: const [
+              DropdownMenuItem(value: 'All', child: Text('All Time')),
+              DropdownMenuItem(value: 'Today', child: Text("Today's Report")),
+              DropdownMenuItem(value: 'Monthly', child: Text('Current Month Report')),
+            ],
+            onChanged: (v) => setState(() => _filterType = v ?? 'All'),
+          ),
+          const SizedBox(height: 12),
+          StreamBuilder<QuerySnapshot>(
+            stream: FirebaseFirestore.instance.collection('departments').orderBy('name').snapshots(),
+            builder: (context, snap) {
+              final depts = ['All', ...(snap.data?.docs.map((d) => d['name'].toString()).toList() ?? [])];
+              return DropdownButtonFormField<String>(
+                value: depts.contains(_selectedDept) ? _selectedDept : 'All',
+                decoration: const InputDecoration(labelText: 'Filter by Department', border: OutlineInputBorder()),
+                items: depts.map((d) => DropdownMenuItem(value: d, child: Text(d))).toList(),
+                onChanged: (v) => setState(() => _selectedDept = v ?? 'All'),
+              );
+            },
+          ),
+          const SizedBox(height: 24),
+          SizedBox(
+            width: double.infinity,
+            height: 48,
+            child: ElevatedButton.icon(
+              onPressed: _exportPdf,
+              icon: const Icon(Icons.picture_as_pdf),
+              label: const Text('Download / Share PDF Report'),
+            ),
+          ),
+          const SizedBox(height: 12),
+          SizedBox(
+            width: double.infinity,
+            height: 48,
+            child: ElevatedButton.icon(
+              onPressed: _exportExcel,
+              icon: const Icon(Icons.table_chart),
+              label: const Text('Download / Share Excel (.xlsx) Report'),
+            ),
+          ),
+          const SizedBox(height: 12),
+          SizedBox(
+            width: double.infinity,
+            height: 48,
+            child: OutlinedButton.icon(
+              onPressed: _exportCsv,
+              icon: const Icon(Icons.text_snippet),
+              label: const Text('Download / Share CSV Report'),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class AccountantHomeScreen extends StatelessWidget {
+  final Map<String, dynamic> userData;
+  const AccountantHomeScreen({super.key, required this.userData});
+
+  void _showPaymentDialog(BuildContext context, DocumentSnapshot doc) {
+    final d = doc.data() as Map<String, dynamic>;
+    final paidCtrl = TextEditingController(text: d['amount'].toString());
+    String mode = 'UPI / Bank Transfer';
+
+    showDialog(
+      context: context,
+      builder: (_) => AlertDialog(
+        title: Text('Pay ${d['userName']}'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: paidCtrl,
+              keyboardType: TextInputType.number,
+              decoration: const InputDecoration(labelText: 'Paid Amount (₹)'),
+            ),
+            const SizedBox(height: 12),
+            DropdownButtonFormField<String>(
+              value: mode,
+              items: const [
+                DropdownMenuItem(value: 'UPI / Bank Transfer', child: Text('UPI / Bank Transfer')),
+                DropdownMenuItem(value: 'Cash', child: Text('Cash')),
+                DropdownMenuItem(value: 'Cheque', child: Text('Cheque')),
+              ],
+              onChanged: (v) => mode = v ?? 'UPI / Bank Transfer',
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
+          ElevatedButton(
+            onPressed: () async {
+              await doc.reference.update({
+                'status': 'paid',
+                'paidAmount': double.tryParse(paidCtrl.text) ?? 0.0,
+                'paymentMode': mode,
+                'paidAt': FieldValue.serverTimestamp(),
+              });
+              if (context.mounted) Navigator.pop(context);
+            },
+            child: const Text('Confirm Payment'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('RPAM Accounts - Approved Bills'),
+        actions: [
+          IconButton(icon: const Icon(Icons.logout), onPressed: () => FirebaseAuth.instance.signOut())
+        ],
+      ),
+      body: StreamBuilder<QuerySnapshot>(
+        stream: FirebaseFirestore.instance
+            .collection('expenses')
+            .where('status', whereIn: ['approved_admin', 'paid'])
+            .snapshots(),
+        builder: (context, snap) {
+          if (!snap.hasData) return const Center(child: CircularProgressIndicator());
+          final docs = snap.data!.docs;
+          if (docs.isEmpty) return const Center(child: Text('Koi Admin-approved bill pending nahi hai.'));
+
+          return ListView.builder(
+            itemCount: docs.length,
+            itemBuilder: (context, i) {
+              final doc = docs[i];
+              final d = doc.data() as Map<String, dynamic>;
+              final isPaid = d['status'] == 'paid';
+
+              return Card(
+                margin: const EdgeInsets.all(10),
+                child: ListTile(
+                  title: Text('${d['title']} - ₹${d['amount']}'),
+                  subtitle: Text('${d['userName']} (${d['department']})\nStatus: ${isPaid ? "PAID ₹${d['paidAmount']} (${d['paymentMode']})" : "APPROVED BY ADMIN"}'),
+                  isThreeLine: true,
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      IconButton(
+                        icon: const Icon(Icons.receipt),
+                        onPressed: () => showDialog(
+                          context: context,
+                          builder: (_) => Dialog(child: Image.network(d['receiptUrl'].toString())),
+                        ),
+                      ),
+                      if (!isPaid)
+                        ElevatedButton(
+                          onPressed: () => _showPaymentDialog(context, doc),
+                          child: const Text('Pay'),
+                        ),
+                    ],
+                  ),
+                ),
+              );
+            },
+          );
+        },
+      ),
+    );
+  }
+}
+// === END OF FILE ===
