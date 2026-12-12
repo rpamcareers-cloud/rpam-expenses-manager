@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "88793966203",
+    "project_id": "rpam-expense-manager",
+    "storage_bucket": "rpam-expense-manager.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:88793966203:android:b78f07d44419ec7b9464de",
+        "android_client_info": {
+          "package_name": "com.rpam.expensemanager"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAVjLgkINYTeoMPBOxuIuo3WUDjWMY0hWo"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
