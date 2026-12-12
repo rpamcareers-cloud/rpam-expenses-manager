@@ -10,18 +10,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
       - uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.24.0'
+          flutter-version: '3.24.5'
           channel: 'stable'
 
-      - name: Create Flutter Project with Package Name
+      - name: Create Flutter Project
         run: |
           flutter create --org com.rpam --project-name expensesmanager temp_app
           cp main.dart temp_app/lib/main.dart
           cp google-services.json temp_app/android/app/google-services.json
 
-      - name: Configure Dependencies and Android Gradle
+      - name: Configure Dependencies and Gradle
         working-directory: temp_app
         run: |
           cat << 'EOF' > pubspec.yaml
@@ -49,11 +55,67 @@ jobs:
             uses-material-design: true
           EOF
 
-          # Add Google Services plugin to settings.gradle & app/build.gradle
-          sed -i 's/id "com.android.application"/id "com.android.application"\n    id "com.google.gms.google-services" version "4.4.2" apply false/' android/settings.gradle
-          sed -i 's/id "com.android.application"/id "com.android.application"\n    id "com.google.gms.google-services"/' android/app/build.gradle
-          sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 23/' android/app/build.gradle
-          sed -i 's/android:label="expensesmanager"/android:label="RPAM Expenses Manager"/' android/app/src/main/AndroidManifest.xml
+          cat << 'EOF' > android/app/src/main/AndroidManifest.xml
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.CAMERA"/>
+              <uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/>
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/>
+              <application
+                  android:label="RPAM Expenses Manager"
+                  android:name="${applicationName}"
+                  android:icon="@mipmap/ic_launcher">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTop"
+                      android:taskAffinity=""
+                      android:theme="@style/LaunchTheme"
+                      android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
+                      android:hardwareAccelerated="true"
+                      android:windowSoftInputMode="adjustResize">
+                      <meta-data
+                        android:name="io.flutter.embedding.android.NormalTheme"
+                        android:resource="@style/NormalTheme"
+                        />
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <meta-data
+                      android:name="flutterEmbedding"
+                      android:value="2" />
+              </application>
+          </manifest>
+          EOF
+
+          python3 -c '
+          import os, re
+          if os.path.exists("android/settings.gradle"):
+              s = open("android/settings.gradle").read()
+              if "google-services" not in s:
+                  s = s.replace("plugins {", "plugins {\n    id \"com.google.gms.google-services\" version \"4.4.2\" apply false")
+                  open("android/settings.gradle", "w").write(s)
+          elif os.path.exists("android/settings.gradle.kts"):
+              s = open("android/settings.gradle.kts").read()
+              if "google-services" not in s:
+                  s = s.replace("plugins {", "plugins {\n    id(\"com.google.gms.google-services\") version \"4.4.2\" apply false")
+                  open("android/settings.gradle.kts", "w").write(s)
+
+          if os.path.exists("android/app/build.gradle"):
+              b = open("android/app/build.gradle").read()
+              if "google-services" not in b:
+                  b = b.replace("plugins {", "plugins {\n    id \"com.google.gms.google-services\"")
+              b = re.sub(r"minSdk\s*=\s*flutter\.minSdkVersion", "minSdk = 23", b)
+              open("android/app/build.gradle", "w").write(b)
+          elif os.path.exists("android/app/build.gradle.kts"):
+              b = open("android/app/build.gradle.kts").read()
+              if "google-services" not in b:
+                  b = b.replace("plugins {", "plugins {\n    id(\"com.google.gms.google-services\")")
+              b = re.sub(r"minSdk\s*=\s*flutter\.minSdkVersion", "minSdk = 23", b)
+              open("android/app/build.gradle.kts", "w").write(b)
+          '
 
       - name: Build Release APK
         working-directory: temp_app
