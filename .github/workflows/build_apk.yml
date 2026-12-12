@@ -1,0 +1,68 @@
+name: Build RPAM Expenses Manager APK
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.0'
+          channel: 'stable'
+
+      - name: Create Flutter Project with Package Name
+        run: |
+          flutter create --org com.rpam --project-name expensesmanager temp_app
+          cp main.dart temp_app/lib/main.dart
+          cp google-services.json temp_app/android/app/google-services.json
+
+      - name: Configure Dependencies and Android Gradle
+        working-directory: temp_app
+        run: |
+          cat << 'EOF' > pubspec.yaml
+          name: expensesmanager
+          description: RPAM Expenses Manager
+          publish_to: 'none'
+          version: 1.0.0+1
+          environment:
+            sdk: '>=3.2.0 <4.0.0'
+          dependencies:
+            flutter:
+              sdk: flutter
+            firebase_core: ^3.6.0
+            firebase_auth: ^5.3.1
+            cloud_firestore: ^5.4.4
+            image_picker: ^1.1.2
+            flutter_image_compress: ^2.3.0
+            http: ^1.2.2
+            path_provider: ^2.1.4
+            intl: ^0.19.0
+            pdf: ^3.11.1
+            excel: ^4.0.6
+            share_plus: ^10.0.2
+          flutter:
+            uses-material-design: true
+          EOF
+
+          # Add Google Services plugin to settings.gradle & app/build.gradle
+          sed -i 's/id "com.android.application"/id "com.android.application"\n    id "com.google.gms.google-services" version "4.4.2" apply false/' android/settings.gradle
+          sed -i 's/id "com.android.application"/id "com.android.application"\n    id "com.google.gms.google-services"/' android/app/build.gradle
+          sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 23/' android/app/build.gradle
+          sed -i 's/android:label="expensesmanager"/android:label="RPAM Expenses Manager"/' android/app/src/main/AndroidManifest.xml
+
+      - name: Build Release APK
+        working-directory: temp_app
+        run: |
+          flutter pub get
+          flutter build apk --release
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: RPAM-Expenses-Manager-APK
+          path: temp_app/build/app/outputs/flutter-apk/app-release.apk
