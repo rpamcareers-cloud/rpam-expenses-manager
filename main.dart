@@ -13,8 +13,8 @@ import 'package:path_provider/path_provider.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:share_plus/share_plus.dart';
 
-const String cloudinaryCloudName = "YAHAN_APNA_CLOUD_NAME_LIKHEIN";
-const String cloudinaryUploadPreset = "YAHAN_APNA_PRESET_LIKHEIN";
+const String cloudinaryCloudName = "gkzl6iaj";
+const String cloudinaryUploadPreset = "lj2fcpqk";
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -288,88 +288,3 @@ class _EmployeeHomeScreenState extends State<EmployeeHomeScreen> {
             StreamBuilder<QuerySnapshot>(
               stream: FirebaseFirestore.instance
                   .collection('expenses')
-                  .where('userId', isEqualTo: widget.userData['uid'])
-                  .snapshots(),
-              builder: (context, snap) {
-                if (!snap.hasData) return const CircularProgressIndicator();
-                final docs = snap.data!.docs;
-                return ListView.builder(
-                  shrinkWrap: true,
-                  physics: const NeverScrollableScrollPhysics(),
-                  itemCount: docs.length,
-                  itemBuilder: (context, i) {
-                    final d = docs[i].data() as Map<String, dynamic>;
-                    return Card(
-                      child: ListTile(
-                        title: Text('${d['title']} - ₹${d['amount']}'),
-                        subtitle: Text('Status: ${d['status'].toString().toUpperCase()} \vert{} Paid: ₹${d['paidAmount']}'),
-                      ),
-                    );
-                  },
-                );
-              },
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-// ==================== ADMIN SCREEN ====================
-class AdminHomeScreen extends StatefulWidget {
-  final Map<String, dynamic> adminData;
-  const AdminHomeScreen({super.key, required this.adminData});
-
-  @override
-  State<AdminHomeScreen> createState() => _AdminHomeScreenState();
-}
-
-class _AdminHomeScreenState extends State<AdminHomeScreen> {
-  int _tabIndex = 0;
-
-  @override
-  Widget build(BuildContext context) {
-    final pages = [
-      const AdminApprovalsAndDashboardTab(),
-      const AdminDepartmentsTab(),
-      const AdminUsersTab(),
-      const AdminReportsTab(),
-    ];
-
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('RPAM Expenses Manager (Admin)'),
-        actions: [
-          IconButton(icon: const Icon(Icons.logout), onPressed: () => FirebaseAuth.instance.signOut())
-        ],
-      ),
-      body: pages[_tabIndex],
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _tabIndex,
-        onDestinationSelected: (i) => setState(() => _tabIndex = i),
-        destinations: const [
-          NavigationDestination(icon: Icon(Icons.dashboard), label: 'Approvals'),
-          NavigationDestination(icon: Icon(Icons.apartment), label: 'Departments'),
-          NavigationDestination(icon: Icon(Icons.people), label: 'Users'),
-          NavigationDestination(icon: Icon(Icons.picture_as_pdf), label: 'Reports'),
-        ],
-      ),
-    );
-  }
-}
-
-// ---------- TAB 1: ADMIN APPROVALS & LIVE TODAY SUMMARY ----------
-class AdminApprovalsAndDashboardTab extends StatelessWidget {
-  const AdminApprovalsAndDashboardTab({super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    return StreamBuilder<QuerySnapshot>(
-      stream: FirebaseFirestore.instance.collection('expenses').orderBy('createdAt', descending: true).snapshots(),
-      builder: (context, snap) {
-        if (!snap.hasData) return const Center(child: CircularProgressIndicator());
-        final docs = snap.data!.docs;
-
-        double todayTotal = 0;
-        final now = Date
