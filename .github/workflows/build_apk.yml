@@ -76,6 +76,67 @@ jobs:
             }
           }
 
+          // ==================== RECEIPT VIEW & DOWNLOAD DIALOG ====================
+          void showReceiptDialog(BuildContext context, String imageUrl, String title) {
+            bool downloading = false;
+            showDialog(
+              context: context,
+              builder: (ctx) => StatefulBuilder(
+                builder: (ctx, setDialogState) => AlertDialog(
+                  title: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                  content: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxHeight: 380),
+                        child: InteractiveViewer(
+                          child: Image.network(
+                            imageUrl,
+                            loadingBuilder: (c, child, prog) =>
+                                prog == null ? child : const Padding(padding: EdgeInsets.all(24), child: CircularProgressIndicator()),
+                            errorBuilder: (c, e, s) => const Text('Receipt load nahi ho payi'),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      if (downloading) const LinearProgressIndicator(),
+                    ],
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(ctx),
+                      child: const Text('Close'),
+                    ),
+                    ElevatedButton.icon(
+                      icon: const Icon(Icons.download),
+                      label: const Text('Download / Share'),
+                      onPressed: downloading
+                          ? null
+                          : () async {
+                              setDialogState(() => downloading = true);
+                              try {
+                                final response = await http.get(Uri.parse(imageUrl));
+                                final dir = await getTemporaryDirectory();
+                                final cleanName = title.replaceAll(RegExp(r'[^a-zA-Z0-9]'), '_');
+                                final file = File('${dir.path}/Receipt_${cleanName}_${DateTime.now().millisecondsSinceEpoch}.jpg');
+                                await file.writeAsBytes(response.bodyBytes);
+                                await Share.shareXFiles([XFile(file.path)], text: 'RPAM Receipt: $title');
+                              } catch (e) {
+                                if (context.mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Download error: $e')));
+                                }
+                              } finally {
+                                setDialogState(() => downloading = false);
+                              }
+                            },
+                    ),
+                  ],
+                ),
+              ),
+            );
+          }
+
+          // ==================== AUTH GATE ====================
           class AuthGate extends StatelessWidget {
             const AuthGate({super.key});
 
@@ -111,6 +172,7 @@ jobs:
             }
           }
 
+          // ==================== LOGIN SCREEN ====================
           class LoginScreen extends StatefulWidget {
             const LoginScreen({super.key});
 
@@ -183,6 +245,7 @@ jobs:
             }
           }
 
+          // ==================== IMAGE COMPRESS + CLOUDINARY HELPER ====================
           Future<String?> compressAndUploadReceipt(File rawFile) async {
             final dir = await getTemporaryDirectory();
             final targetPath = '${dir.path}/rpam_receipt_${DateTime.now().millisecondsSinceEpoch}.jpg';
@@ -210,6 +273,7 @@ jobs:
             return null;
           }
 
+          // ==================== EMPLOYEE DASHBOARD & EXPENSE SCREEN ====================
           class EmployeeHomeScreen extends StatefulWidget {
             final Map<String, dynamic> userData;
             const EmployeeHomeScreen({super.key, required this.userData});
@@ -276,6 +340,25 @@ jobs:
               }
             }
 
+            Widget _statBox(String label, String value, Color color) {
+              return Expanded(
+                child: Card(
+                  color: color.withValues(alpha: 0.1),
+                  elevation: 0,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 8),
+                    child: Column(
+                      children: [
+                        Text(value, style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: color)),
+                        const SizedBox(height: 4),
+                        Text(label, style: const TextStyle(fontSize: 11), textAlign: TextAlign.center),
+                      ],
+                    ),
+                  ),
+                ),
+              );
+            }
+
             @override
             Widget build(BuildContext context) {
               return Scaffold(
@@ -285,70 +368,111 @@ jobs:
                     IconButton(icon: const Icon(Icons.logout), onPressed: () => FirebaseAuth.instance.signOut())
                   ],
                 ),
-                body: SingleChildScrollView(
-                  padding: const EdgeInsets.all(16),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text('Naya Expense Upload Karein', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
-                      const SizedBox(height: 12),
-                      TextField(controller: _titleCtrl, decoration: const InputDecoration(labelText: 'Expense Title (e.g., Stationery)', border: OutlineInputBorder())),
-                      const SizedBox(height: 10),
-                      TextField(controller: _amountCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Amount (Rs)', border: OutlineInputBorder())),
-                      const SizedBox(height: 10),
-                      TextField(controller: _descCtrl, decoration: const InputDecoration(labelText: 'Details / Note', border: OutlineInputBorder())),
-                      const SizedBox(height: 12),
-                      Wrap(
-                        spacing: 10,
-                        crossAxisAlignment: WrapCrossAlignment.center,
+                body: StreamBuilder<QuerySnapshot>(
+                  stream: FirebaseFirestore.instance
+                      .collection('expenses')
+                      .where('userId', isEqualTo: widget.userData['uid'])
+                      .snapshots(),
+                  builder: (context, snap) {
+                    final docs = snap.data?.docs ?? [];
+                    double totalClaimed = 0;
+                    double totalPaid = 0;
+                    int pendingCount = 0;
+
+                    for (var doc in docs) {
+                      final d = doc.data() as Map<String, dynamic>;
+                      totalClaimed += ((d['amount'] ?? 0) as num).toDouble();
+                      totalPaid += ((d['paidAmount'] ?? 0) as num).toDouble();
+                      if (d['status'] == 'pending_admin' || d['status'] == 'approved_admin') {
+                        pendingCount++;
+                      }
+                    }
+
+                    return SingleChildScrollView(
+                      padding: const EdgeInsets.all(16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          ElevatedButton.icon(onPressed: () => _pickReceipt(ImageSource.camera), icon: const Icon(Icons.camera_alt), label: const Text('Camera')),
-                          OutlinedButton.icon(onPressed: () => _pickReceipt(ImageSource.gallery), icon: const Icon(Icons.photo_library), label: const Text('Gallery')),
-                          if (_receiptImage != null) const Text('Receipt Selected', style: TextStyle(color: Colors.green, fontWeight: FontWeight.bold)),
+                          // EMPLOYEE DASHBOARD SUMMARY
+                          const Text('Mera Expense Dashboard', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+                          const SizedBox(height: 8),
+                          Row(
+                            children: [
+                              _statBox('Total Kharcha', 'Rs.${totalClaimed.toStringAsFixed(0)}', Colors.blue.shade800),
+                              _statBox('Total Paid', 'Rs.${totalPaid.toStringAsFixed(0)}', Colors.green.shade800),
+                              _statBox('Pending Req.', '$pendingCount / ${docs.length}', Colors.orange.shade800),
+                            ],
+                          ),
+                          const Divider(height: 28),
+
+                          // NEW EXPENSE FORM
+                          const Text('Naya Expense Upload Karein', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                          const SizedBox(height: 10),
+                          TextField(controller: _titleCtrl, decoration: const InputDecoration(labelText: 'Expense Title (e.g., Stationery)', border: OutlineInputBorder())),
+                          const SizedBox(height: 10),
+                          TextField(controller: _amountCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Amount (Rs)', border: OutlineInputBorder())),
+                          const SizedBox(height: 10),
+                          TextField(controller: _descCtrl, decoration: const InputDecoration(labelText: 'Details / Note', border: OutlineInputBorder())),
+                          const SizedBox(height: 12),
+                          Wrap(
+                            spacing: 10,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              ElevatedButton.icon(onPressed: () => _pickReceipt(ImageSource.camera), icon: const Icon(Icons.camera_alt), label: const Text('Camera')),
+                              OutlinedButton.icon(onPressed: () => _pickReceipt(ImageSource.gallery), icon: const Icon(Icons.photo_library), label: const Text('Gallery')),
+                              if (_receiptImage != null) const Text('Receipt Selected ✓', style: TextStyle(color: Colors.green, fontWeight: FontWeight.bold)),
+                            ],
+                          ),
+                          const SizedBox(height: 14),
+                          SizedBox(
+                            width: double.infinity,
+                            height: 46,
+                            child: ElevatedButton(
+                              onPressed: _submitting ? null : _submitExpense,
+                              child: _submitting ? const CircularProgressIndicator() : const Text('Submit Expense'),
+                            ),
+                          ),
+                          const Divider(height: 32),
+
+                          // REQUEST HISTORY LIST
+                          Text('Meri Bheji Hui Requests (${docs.length})', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                          const SizedBox(height: 8),
+                          if (!snap.hasData)
+                            const Center(child: CircularProgressIndicator())
+                          else if (docs.isEmpty)
+                            const Text('Abhi tak koi expense request nahi bheji gayi hai.')
+                          else
+                            ListView.builder(
+                              shrinkWrap: true,
+                              physics: const NeverScrollableScrollPhysics(),
+                              itemCount: docs.length,
+                              itemBuilder: (context, i) {
+                                final d = docs[i].data() as Map<String, dynamic>;
+                                final ts = d['createdAt'] as Timestamp?;
+                                final dateStr = ts != null ? DateFormat('dd MMM yyyy').format(ts.toDate()) : 'Just now';
+                                return Card(
+                                  child: ListTile(
+                                    title: Text('${d['title']} - Rs.${d['amount']}', style: const TextStyle(fontWeight: FontWeight.bold)),
+                                    subtitle: Text('Date: $dateStr\nStatus: ${d['status'].toString().toUpperCase()} | Paid: Rs.${d['paidAmount']}'),
+                                    isThreeLine: true,
+                                    trailing: IconButton(
+                                      icon: const Icon(Icons.receipt_long, color: Colors.green),
+                                      onPressed: () => showReceiptDialog(context, d['receiptUrl'].toString(), d['title'].toString()),
+                                    ),
+                                  ),
+                                );
+                              },
+                            ),
                         ],
                       ),
-                      const SizedBox(height: 16),
-                      SizedBox(
-                        width: double.infinity,
-                        height: 46,
-                        child: ElevatedButton(
-                          onPressed: _submitting ? null : _submitExpense,
-                          child: _submitting ? const CircularProgressIndicator() : const Text('Submit Expense'),
-                        ),
-                      ),
-                      const Divider(height: 32),
-                      const Text('Meri Purani Requests', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-                      StreamBuilder<QuerySnapshot>(
-                        stream: FirebaseFirestore.instance
-                            .collection('expenses')
-                            .where('userId', isEqualTo: widget.userData['uid'])
-                            .snapshots(),
-                        builder: (context, snap) {
-                          if (!snap.hasData) return const CircularProgressIndicator();
-                          final docs = snap.data!.docs;
-                          return ListView.builder(
-                            shrinkWrap: true,
-                            physics: const NeverScrollableScrollPhysics(),
-                            itemCount: docs.length,
-                            itemBuilder: (context, i) {
-                              final d = docs[i].data() as Map<String, dynamic>;
-                              return Card(
-                                child: ListTile(
-                                  title: Text('${d['title']} - Rs.${d['amount']}'),
-                                  subtitle: Text('Status: ${d['status'].toString().toUpperCase()} | Paid: Rs.${d['paidAmount']}'),
-                                ),
-                              );
-                            },
-                          );
-                        },
-                      ),
-                    ],
-                  ),
+                    );
+                  },
                 ),
               );
             }
           }
 
+          // ==================== ADMIN SCREEN (5 TABS) ====================
           class AdminHomeScreen extends StatefulWidget {
             final Map<String, dynamic> adminData;
             const AdminHomeScreen({super.key, required this.adminData});
@@ -364,6 +488,7 @@ jobs:
             Widget build(BuildContext context) {
               final pages = [
                 const AdminApprovalsAndDashboardTab(),
+                const AdminDepartmentWiseViewTab(),
                 const AdminDepartmentsTab(),
                 const AdminUsersTab(),
                 const AdminReportsTab(),
@@ -382,15 +507,17 @@ jobs:
                   onDestinationSelected: (i) => setState(() => _tabIndex = i),
                   destinations: const [
                     NavigationDestination(icon: Icon(Icons.dashboard), label: 'Approvals'),
-                    NavigationDestination(icon: Icon(Icons.apartment), label: 'Departments'),
+                    NavigationDestination(icon: Icon(Icons.folder_shared), label: 'Dept View'),
+                    NavigationDestination(icon: Icon(Icons.apartment), label: 'Depts'),
                     NavigationDestination(icon: Icon(Icons.people), label: 'Users'),
-                    NavigationDestination(icon: Icon(Icons.picture_as_pdf), label: 'Reports'),
+                    NavigationDestination(icon: Icon(Icons.analytics), label: 'Reports'),
                   ],
                 ),
               );
             }
           }
 
+          // ---------- TAB 1: ADMIN APPROVALS & LIVE TODAY SUMMARY ----------
           class AdminApprovalsAndDashboardTab extends StatelessWidget {
             const AdminApprovalsAndDashboardTab({super.key});
 
@@ -447,10 +574,11 @@ jobs:
                                       children: [
                                         TextButton.icon(
                                           icon: const Icon(Icons.receipt),
-                                          label: const Text('View Receipt'),
-                                          onPressed: () => showDialog(
-                                            context: context,
-                                            builder: (_) => Dialog(child: Image.network(d['receiptUrl'].toString())),
+                                          label: const Text('View / Download Receipt'),
+                                          onPressed: () => showReceiptDialog(
+                                            context,
+                                            d['receiptUrl'].toString(),
+                                            '${d['department']}_${d['title']}',
                                           ),
                                         ),
                                         if (d['status'] == 'pending_admin') ...[
@@ -480,6 +608,114 @@ jobs:
             }
           }
 
+          // ---------- TAB 2: DEPARTMENT-WISE ALL REQUESTS & RECEIPT DOWNLOAD ----------
+          class AdminDepartmentWiseViewTab extends StatefulWidget {
+            const AdminDepartmentWiseViewTab({super.key});
+
+            @override
+            State<AdminDepartmentWiseViewTab> createState() => _AdminDepartmentWiseViewTabState();
+          }
+
+          class _AdminDepartmentWiseViewTabState extends State<AdminDepartmentWiseViewTab> {
+            String _selectedDept = 'All';
+
+            @override
+            Widget build(BuildContext context) {
+              return Column(
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: StreamBuilder<QuerySnapshot>(
+                      stream: FirebaseFirestore.instance.collection('departments').orderBy('name').snapshots(),
+                      builder: (context, snap) {
+                        final List<String> depts = [
+                          'All',
+                          ...(snap.data?.docs.map((d) => d['name'].toString()).toList() ?? <String>[])
+                        ];
+                        return DropdownButtonFormField<String>(
+                          value: depts.contains(_selectedDept) ? _selectedDept : 'All',
+                          decoration: const InputDecoration(
+                            labelText: 'Department Chunein (Sabhi Requests Dekhne Ke Liye)',
+                            border: OutlineInputBorder(),
+                          ),
+                          items: depts.map((d) => DropdownMenuItem<String>(value: d, child: Text(d))).toList(),
+                          onChanged: (v) => setState(() => _selectedDept = v ?? 'All'),
+                        );
+                      },
+                    ),
+                  ),
+                  Expanded(
+                    child: StreamBuilder<QuerySnapshot>(
+                      stream: FirebaseFirestore.instance.collection('expenses').orderBy('createdAt', descending: true).snapshots(),
+                      builder: (context, snap) {
+                        if (!snap.hasData) return const Center(child: CircularProgressIndicator());
+                        final filtered = snap.data!.docs.where((doc) {
+                          final d = doc.data() as Map<String, dynamic>;
+                          if (_selectedDept == 'All') return true;
+                          return d['department'] == _selectedDept;
+                        }).toList();
+
+                        double deptTotal = 0;
+                        double deptPaid = 0;
+                        for (var doc in filtered) {
+                          final d = doc.data() as Map<String, dynamic>;
+                          deptTotal += ((d['amount'] ?? 0) as num).toDouble();
+                          deptPaid += ((d['paidAmount'] ?? 0) as num).toDouble();
+                        }
+
+                        return Column(
+                          children: [
+                            Card(
+                              margin: const EdgeInsets.symmetric(horizontal: 12),
+                              color: Colors.blue.shade50,
+                              child: ListTile(
+                                title: Text('$_selectedDept Summary (${filtered.length} Requests)',
+                                    style: const TextStyle(fontWeight: FontWeight.bold)),
+                                subtitle: Text('Total Claimed: Rs.${deptTotal.toStringAsFixed(0)} | Paid: Rs.${deptPaid.toStringAsFixed(0)}'),
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            Expanded(
+                              child: filtered.isEmpty
+                                  ? const Center(child: Text('Is department mein abhi koi request nahi hai.'))
+                                  : ListView.builder(
+                                      itemCount: filtered.length,
+                                      itemBuilder: (context, i) {
+                                        final d = filtered[i].data() as Map<String, dynamic>;
+                                        final ts = d['createdAt'] as Timestamp?;
+                                        final dtStr = ts != null ? DateFormat('dd-MM-yyyy').format(ts.toDate()) : '';
+                                        return Card(
+                                          margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+                                          child: ListTile(
+                                            title: Text('${d['title']} - Rs.${d['amount']}',
+                                                style: const TextStyle(fontWeight: FontWeight.bold)),
+                                            subtitle: Text('${d['userName']} (${d['department']}) | $dtStr\nStatus: ${d['status']} | Paid: Rs.${d['paidAmount']}'),
+                                            isThreeLine: true,
+                                            trailing: IconButton(
+                                              icon: const Icon(Icons.download_for_offline, color: Colors.green, size: 30),
+                                              tooltip: 'View & Download Receipt',
+                                              onPressed: () => showReceiptDialog(
+                                                context,
+                                                d['receiptUrl'].toString(),
+                                                '${d['department']}_${d['title']}',
+                                              ),
+                                            ),
+                                          ),
+                                        );
+                                      },
+                                    ),
+                            ),
+                          ],
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              );
+            }
+          }
+
+          // ---------- TAB 3: DYNAMIC DEPARTMENTS TAB ----------
           class AdminDepartmentsTab extends StatefulWidget {
             const AdminDepartmentsTab({super.key});
 
@@ -558,6 +794,7 @@ jobs:
             }
           }
 
+          // ---------- TAB 4: ADMIN USER CREATION & PASSWORD RESET ----------
           class AdminUsersTab extends StatefulWidget {
             const AdminUsersTab({super.key});
 
@@ -629,11 +866,11 @@ jobs:
                     StreamBuilder<QuerySnapshot>(
                       stream: FirebaseFirestore.instance.collection('departments').orderBy('name').snapshots(),
                       builder: (context, snap) {
-                        final depts = snap.data?.docs.map((d) => d['name'].toString()).toList() ?? [];
+                        final List<String> depts = snap.data?.docs.map((d) => d['name'].toString()).toList() ?? <String>[];
                         return DropdownButtonFormField<String>(
                           value: depts.contains(_selectedDept) ? _selectedDept : null,
                           decoration: const InputDecoration(labelText: 'Select Department', border: OutlineInputBorder()),
-                          items: depts.map((d) => DropdownMenuItem(value: d, child: Text(d))).toList(),
+                          items: depts.map((d) => DropdownMenuItem<String>(value: d, child: Text(d))).toList(),
                           onChanged: (v) => setState(() => _selectedDept = v),
                         );
                       },
@@ -693,6 +930,7 @@ jobs:
             }
           }
 
+          // ---------- TAB 5: REPORTS VIEW + DOWNLOAD (DAILY, WEEKLY, MONTHLY) ----------
           class AdminReportsTab extends StatefulWidget {
             const AdminReportsTab({super.key});
 
@@ -701,19 +939,23 @@ jobs:
           }
 
           class _AdminReportsTabState extends State<AdminReportsTab> {
-            String _filterType = 'All';
+            String _filterType = 'Daily';
             String _selectedDept = 'All';
 
-            Future<List<dynamic>> _fetchFilteredExpenses() async {
-              final snap = await FirebaseFirestore.instance.collection('expenses').orderBy('createdAt', descending: true).get();
+            List> _filterDocs(List<QueryDocumentSnapshot> docs) {
               final now = DateTime.now();
-              return snap.docs.map((e) => e.data()).where((d) {
+              final sevenDaysAgo = now.subtract(const Duration(days: 7));
+
+              return docs.map((e) => e.data() as Map<String, dynamic>).where((d) {
                 if (_selectedDept != 'All' && d['department'] != _selectedDept) return false;
                 final ts = d['createdAt'] as Timestamp?;
                 if (ts == null) return true;
                 final dt = ts.toDate();
-                if (_filterType == 'Today') {
+
+                if (_filterType == 'Daily') {
                   return dt.year == now.year && dt.month == now.month && dt.day == now.day;
+                } else if (_filterType == 'Weekly') {
+                  return dt.isAfter(sevenDaysAgo);
                 } else if (_filterType == 'Monthly') {
                   return dt.year == now.year && dt.month == now.month;
                 }
@@ -721,8 +963,7 @@ jobs:
               }).toList();
             }
 
-            Future<void> _exportExcel() async {
-              final data = await _fetchFilteredExpenses();
+            Future<void> _exportExcel(List> data) async {
               var excel = xl.Excel.createExcel();
               xl.Sheet sheet = excel['Expenses'];
               sheet.appendRow([
@@ -735,8 +976,7 @@ jobs:
                 xl.TextCellValue('Status'),
               ]);
 
-              for (var item in data) {
-                final d = item as Map<String, dynamic>;
+              for (var d in data) {
                 final dt = (d['createdAt'] as Timestamp?)?.toDate() ?? DateTime.now();
                 sheet.appendRow([
                   xl.TextCellValue(DateFormat('dd-MM-yyyy').format(dt)),
@@ -752,22 +992,20 @@ jobs:
               final bytes = excel.encode();
               if (bytes == null) return;
               final dir = await getTemporaryDirectory();
-              final file = File('${dir.path}/RPAM_Expenses_Report.xlsx');
+              final file = File('${dir.path}/RPAM_${_filterType}_${_selectedDept}_Report.xlsx');
               await file.writeAsBytes(bytes);
               await Share.shareXFiles([XFile(file.path)], text: 'RPAM Expenses Manager - Excel Report');
             }
 
-            Future<void> _exportPdf() async {
-              final data = await _fetchFilteredExpenses();
+            Future<void> _exportPdf(List> data) async {
               final pdf = pw.Document();
               pdf.addPage(
                 pw.MultiPage(
                   build: (context) => [
-                    pw.Header(level: 0, child: pw.Text('RPAM Expenses Manager - Report ($_filterType)')),
+                    pw.Header(level: 0, child: pw.Text('RPAM Expenses Manager - $_filterType Report ($_selectedDept)')),
                     pw.TableHelper.fromTextArray(
                       headers: ['Date', 'Dept', 'Employee', 'Title', 'Amount', 'Paid', 'Status'],
-                      data: data.map((item) {
-                        final d = item as Map<String, dynamic>;
+                      data: data.map((d) {
                         final dt = (d['createdAt'] as Timestamp?)?.toDate() ?? DateTime.now();
                         return [
                           DateFormat('dd/MM/yy').format(dt),
@@ -784,91 +1022,147 @@ jobs:
                 ),
               );
               final dir = await getTemporaryDirectory();
-              final file = File('${dir.path}/RPAM_Expenses_Report.pdf');
+              final file = File('${dir.path}/RPAM_${_filterType}_${_selectedDept}_Report.pdf');
               await file.writeAsBytes(await pdf.save());
               await Share.shareXFiles([XFile(file.path)], text: 'RPAM Expenses Manager - PDF Report');
             }
 
-            Future<void> _exportCsv() async {
-              final data = await _fetchFilteredExpenses();
+            Future<void> _exportCsv(List> data) async {
               final buffer = StringBuffer('Date,Department,Employee,Title,Claimed,Paid,Status\n');
-              for (var item in data) {
-                final d = item as Map<String, dynamic>;
+              for (var d in data) {
                 final dt = (d['createdAt'] as Timestamp?)?.toDate() ?? DateTime.now();
                 buffer.writeln(
                     '${DateFormat('dd-MM-yyyy').format(dt)},"${d['department']}","${d['userName']}","${d['title']}",${d['amount']},${d['paidAmount']},${d['status']}');
               }
               final dir = await getTemporaryDirectory();
-              final file = File('${dir.path}/RPAM_Expenses_Report.csv');
+              final file = File('${dir.path}/RPAM_${_filterType}_${_selectedDept}_Report.csv');
               await file.writeAsString(buffer.toString());
               await Share.shareXFiles([XFile(file.path)], text: 'RPAM Expenses Manager - CSV Report');
             }
 
             @override
             Widget build(BuildContext context) {
-              return Padding(
-                padding: const EdgeInsets.all(16),
-                child: Column(
-                  children: [
-                    DropdownButtonFormField<String>(
-                      value: _filterType,
-                      decoration: const InputDecoration(labelText: 'Time Period', border: OutlineInputBorder()),
-                      items: const [
-                        DropdownMenuItem(value: 'All', child: Text('All Time')),
-                        DropdownMenuItem(value: 'Today', child: Text("Today's Report")),
-                        DropdownMenuItem(value: 'Monthly', child: Text('Current Month Report')),
+              return StreamBuilder<QuerySnapshot>(
+                stream: FirebaseFirestore.instance.collection('expenses').orderBy('createdAt', descending: true).snapshots(),
+                builder: (context, expSnap) {
+                  final filteredData = expSnap.hasData ? _filterDocs(expSnap.data!.docs) : >[];
+                  double totalClaimed = 0;
+                  double totalPaid = 0;
+                  for (var d in filteredData) {
+                    totalClaimed += ((d['amount'] ?? 0) as num).toDouble();
+                    totalPaid += ((d['paidAmount'] ?? 0) as num).toDouble();
+                  }
+
+                  return Padding(
+                    padding: const EdgeInsets.all(14),
+                    child: Column(
+                      children: [
+                        Row(
+                          children: [
+                            Expanded(
+                              child: DropdownButtonFormField<String>(
+                                value: _filterType,
+                                decoration: const InputDecoration(labelText: 'Report Type', border: OutlineInputBorder()),
+                                items: const [
+                                  DropdownMenuItem(value: 'Daily', child: Text('Daily (Today)')),
+                                  DropdownMenuItem(value: 'Weekly', child: Text('Weekly (7 Days)')),
+                                  DropdownMenuItem(value: 'Monthly', child: Text('Monthly')),
+                                  DropdownMenuItem(value: 'All', child: Text('All Time')),
+                                ],
+                                onChanged: (v) => setState(() => _filterType = v ?? 'Daily'),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: StreamBuilder<QuerySnapshot>(
+                                stream: FirebaseFirestore.instance.collection('departments').orderBy('name').snapshots(),
+                                builder: (context, snap) {
+                                  final List<String> depts = [
+                                    'All',
+                                    ...(snap.data?.docs.map((d) => d['name'].toString()).toList() ?? <String>[])
+                                  ];
+                                  return DropdownButtonFormField<String>(
+                                    value: depts.contains(_selectedDept) ? _selectedDept : 'All',
+                                    decoration: const InputDecoration(labelText: 'Department', border: OutlineInputBorder()),
+                                    items: depts.map((d) => DropdownMenuItem<String>(value: d, child: Text(d))).toList(),
+                                    onChanged: (v) => setState(() => _selectedDept = v ?? 'All'),
+                                  );
+                                },
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        Card(
+                          color: Colors.green.shade50,
+                          child: ListTile(
+                            title: Text('Preview: $_filterType ($_selectedDept) — ${filteredData.length} Entries',
+                                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                            subtitle: Text('Claimed: Rs.${totalClaimed.toStringAsFixed(0)} | Paid: Rs.${totalPaid.toStringAsFixed(0)}'),
+                          ),
+                        ),
+                        // LIVE REPORT VIEW BEFORE DOWNLOAD
+                        Expanded(
+                          child: !expSnap.hasData
+                              ? const Center(child: CircularProgressIndicator())
+                              : filteredData.isEmpty
+                                  ? const Center(child: Text('Is filter mein koi record nahi hai.'))
+                                  : ListView.builder(
+                                      itemCount: filteredData.length,
+                                      itemBuilder: (context, i) {
+                                        final d = filteredData[i];
+                                        final dt = (d['createdAt'] as Timestamp?)?.toDate() ?? DateTime.now();
+                                        return ListTile(
+                                          dense: true,
+                                          title: Text('${d['title']} (${d['department']}) - Rs.${d['amount']}'),
+                                          subtitle: Text('${d['userName']} | ${DateFormat('dd/MM/yy').format(dt)} | ${d['status']}'),
+                                          trailing: IconButton(
+                                            icon: const Icon(Icons.receipt, size: 20),
+                                            onPressed: () => showReceiptDialog(
+                                                context, d['receiptUrl'].toString(), d['title'].toString()),
+                                          ),
+                                        );
+                                      },
+                                    ),
+                        ),
+                        const Divider(),
+                        // DOWNLOAD BUTTONS
+                        Row(
+                          children: [
+                            Expanded(
+                              child: ElevatedButton.icon(
+                                onPressed: filteredData.isEmpty ? null : () => _exportPdf(filteredData),
+                                icon: const Icon(Icons.picture_as_pdf, size: 18),
+                                label: const Text('PDF'),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: ElevatedButton.icon(
+                                onPressed: filteredData.isEmpty ? null : () => _exportExcel(filteredData),
+                                icon: const Icon(Icons.table_chart, size: 18),
+                                label: const Text('Excel'),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: OutlinedButton.icon(
+                                onPressed: filteredData.isEmpty ? null : () => _exportCsv(filteredData),
+                                icon: const Icon(Icons.text_snippet, size: 18),
+                                label: const Text('CSV'),
+                              ),
+                            ),
+                          ],
+                        ),
                       ],
-                      onChanged: (v) => setState(() => _filterType = v ?? 'All'),
                     ),
-                    const SizedBox(height: 12),
-                    StreamBuilder<QuerySnapshot>(
-                      stream: FirebaseFirestore.instance.collection('departments').orderBy('name').snapshots(),
-                      builder: (context, snap) {
-                        final List<String> depts = ['All', ...(snap.data?.docs.map((d) => d['name'].toString()).toList() ?? <String>[])];
-                        return DropdownButtonFormField<String>(
-                          value: depts.contains(_selectedDept) ? _selectedDept : 'All',
-                          decoration: const InputDecoration(labelText: 'Filter by Department', border: OutlineInputBorder()),
-                          items: depts.map((d) => DropdownMenuItem(value: d, child: Text(d))).toList(),
-                          onChanged: (v) => setState(() => _selectedDept = v ?? 'All'),
-                        );
-                      },
-                    ),
-                    const SizedBox(height: 24),
-                    SizedBox(
-                      width: double.infinity,
-                      height: 48,
-                      child: ElevatedButton.icon(
-                        onPressed: _exportPdf,
-                        icon: const Icon(Icons.picture_as_pdf),
-                        label: const Text('Download / Share PDF Report'),
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    SizedBox(
-                      width: double.infinity,
-                      height: 48,
-                      child: ElevatedButton.icon(
-                        onPressed: _exportExcel,
-                        icon: const Icon(Icons.table_chart),
-                        label: const Text('Download / Share Excel (.xlsx) Report'),
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    SizedBox(
-                      width: double.infinity,
-                      height: 48,
-                      child: OutlinedButton.icon(
-                        onPressed: _exportCsv,
-                        icon: const Icon(Icons.text_snippet),
-                        label: const Text('Download / Share CSV Report'),
-                      ),
-                    ),
-                  ],
-                ),
+                  );
+                },
               );
             }
           }
 
+          // ==================== ACCOUNTANT SCREEN ====================
           class AccountantHomeScreen extends StatelessWidget {
             final Map<String, dynamic> userData;
             const AccountantHomeScreen({super.key, required this.userData});
@@ -958,10 +1252,8 @@ jobs:
                               children: [
                                 IconButton(
                                   icon: const Icon(Icons.receipt),
-                                  onPressed: () => showDialog(
-                                    context: context,
-                                    builder: (_) => Dialog(child: Image.network(d['receiptUrl'].toString())),
-                                  ),
+                                  onPressed: () => showReceiptDialog(
+                                      context, d['receiptUrl'].toString(), '${d['department']}_${d['title']}'),
                                 ),
                                 if (!isPaid)
                                   ElevatedButton(
