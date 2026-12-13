@@ -124,6 +124,40 @@ String formatDateTime(Timestamp? ts) {
   return DateFormat('dd MMM yyyy, hh:mm a').format(ts.toDate());
 }
 
+// ==================== USER PROFILE AVATAR WIDGET ====================
+Widget buildUserAvatar({
+  required String photoUrl,
+  required String fallbackName,
+  required Color bgColor,
+  double radius = 18,
+  IconData? fallbackIcon,
+}) {
+  if (photoUrl.isNotEmpty) {
+    return CircleAvatar(
+      radius: radius,
+      backgroundColor: bgColor,
+      backgroundImage: NetworkImage(photoUrl),
+      onBackgroundImageError: (_, __) {},
+    );
+  }
+  final initial =
+      fallbackName.trim().isNotEmpty ? fallbackName.trim()[0].toUpperCase() : '';
+  return CircleAvatar(
+    radius: radius,
+    backgroundColor: bgColor,
+    child: fallbackIcon != null && initial.isEmpty
+        ? Icon(fallbackIcon, color: Colors.white, size: radius)
+        : Text(
+            initial.isNotEmpty ? initial : 'U',
+            style: TextStyle(
+              color: Colors.white,
+              fontWeight: FontWeight.bold,
+              fontSize: radius * 0.85,
+            ),
+          ),
+  );
+}
+
 // ==================== SMART BAMS DEPARTMENT ICON & COLOR ====================
 IconData getDepartmentIcon(String deptName) {
   final d = deptName.toLowerCase();
@@ -454,12 +488,14 @@ class GraphicalBreakdownCard extends StatelessWidget {
   final String heading;
   final Map<String, double> values;
   final List<Color> palette;
+  final double? customTotal;
 
   const GraphicalBreakdownCard({
     super.key,
     required this.heading,
     required this.values,
     required this.palette,
+    this.customTotal,
   });
 
   @override
@@ -468,7 +504,7 @@ class GraphicalBreakdownCard extends StatelessWidget {
     final double maxVal =
         values.values.fold<double>(0, (m, v) => v > m ? v : m);
     final double totalVal =
-        values.values.fold<double>(0, (sum, v) => sum + v);
+        customTotal ?? values.values.fold<double>(0, (sum, v) => sum + v);
     final entries = values.entries.toList();
 
     return Card(
@@ -503,7 +539,7 @@ class GraphicalBreakdownCard extends StatelessWidget {
               final ratio =
                   maxVal > 0 ? (e.value / maxVal).clamp(0.0, 1.0) : 0.0;
               final pct = totalVal > 0
-                  ? ((e.value / totalVal) * 100).toStringAsFixed(0)
+                  ? ((e.value / totalVal) * 100).clamp(0, 100).toStringAsFixed(0)
                   : '0';
               final barColor = palette[i % palette.length];
               return Padding(
@@ -853,17 +889,18 @@ class _LoginScreenState extends State<LoginScreen> {
 }
 
 // ==================== IMAGE COMPRESS + CLOUDINARY HELPER ====================
-Future<String?> compressAndUploadReceipt(File rawFile) async {
+Future<String?> compressAndUploadImage(File rawFile,
+    {String prefix = 'rpam_receipt', int maxDim = 1024}) async {
   final dir = await getTemporaryDirectory();
   final targetPath =
-      '${dir.path}/rpam_receipt_${DateTime.now().millisecondsSinceEpoch}.jpg';
+      '${dir.path}/${prefix}_${DateTime.now().millisecondsSinceEpoch}.jpg';
 
   final compressed = await FlutterImageCompress.compressAndGetFile(
     rawFile.absolute.path,
     targetPath,
-    quality: 65,
-    minWidth: 1024,
-    minHeight: 1024,
+    quality: 70,
+    minWidth: maxDim,
+    minHeight: maxDim,
   );
   if (compressed == null) return null;
 
@@ -924,7 +961,7 @@ class _PersonalExpenseSectionState extends State<PersonalExpenseSection> {
     }
     setState(() => _submitting = true);
     try {
-      final url = await compressAndUploadReceipt(_receiptImage!);
+      final url = await compressAndUploadImage(_receiptImage!);
       if (url == null) throw Exception('Receipt upload failed');
 
       await FirebaseFirestore.instance.collection('expenses').add({
@@ -1055,6 +1092,8 @@ class _PersonalExpenseSectionState extends State<PersonalExpenseSection> {
   @override
   Widget build(BuildContext context) {
     final deptName = (widget.userData['department'] ?? '').toString();
+    final userName = (widget.userData['name'] ?? '').toString();
+    final photoUrl = (widget.userData['photoUrl'] ?? '').toString();
     final deptColor = getDepartmentColor(deptName);
 
     return StreamBuilder<QuerySnapshot>(
@@ -1091,16 +1130,24 @@ class _PersonalExpenseSectionState extends State<PersonalExpenseSection> {
                 color: deptColor.withValues(alpha: 0.1),
                 elevation: 0,
                 child: ListTile(
-                  leading: CircleAvatar(
-                    backgroundColor: deptColor,
-                    child:
-                        Icon(getDepartmentIcon(deptName), color: Colors.white),
+                  leading: buildUserAvatar(
+                    photoUrl: photoUrl,
+                    fallbackName: userName,
+                    bgColor: deptColor,
+                    radius: 24,
                   ),
                   title: Text(
-                    (widget.userData['name'] ?? '').toString(),
+                    userName,
                     style: const TextStyle(fontWeight: FontWeight.bold),
                   ),
-                  subtitle: Text('Department: $deptName'),
+                  subtitle: Row(
+                    children: [
+                      Icon(getDepartmentIcon(deptName),
+                          size: 14, color: deptColor),
+                      const SizedBox(width: 4),
+                      Expanded(child: Text('Department: $deptName')),
+                    ],
+                  ),
                 ),
               ),
               const SizedBox(height: 10),
@@ -1143,6 +1190,7 @@ class _PersonalExpenseSectionState extends State<PersonalExpenseSection> {
               const SizedBox(height: 10),
               GraphicalBreakdownCard(
                 heading: 'My Expense Graphical Status',
+                customTotal: totalClaimed,
                 values: {
                   'Total Claimed': totalClaimed,
                   'Paid Received': totalPaid,
@@ -1362,9 +1410,31 @@ class EmployeeHomeScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final photoUrl = (userData['photoUrl'] ?? '').toString();
+    final userName = (userData['name'] ?? '').toString();
+    final dept = (userData['department'] ?? '').toString();
+
     return Scaffold(
       appBar: AppBar(
-        title: Text('${userData['department']} - ${userData['name']}'),
+        titleSpacing: 12,
+        title: Row(
+          children: [
+            buildUserAvatar(
+              photoUrl: photoUrl,
+              fallbackName: userName,
+              bgColor: getDepartmentColor(dept),
+              radius: 17,
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                '$userName ($dept)',
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 16),
+              ),
+            ),
+          ],
+        ),
         actions: [
           IconButton(
             icon: const Icon(Icons.logout),
@@ -2107,7 +2177,7 @@ class _AdminDepartmentsTabState extends State<AdminDepartmentsTab> {
   }
 }
 
-// ---------- TAB 4: ADMIN USER CREATION, LAST LOGIN, DEVICE, IP & AUDIT REPORT ----------
+// ---------- TAB 4: ADMIN USER CREATION WITH PROFILE PHOTO & AUDIT LOG ----------
 class AdminUsersTab extends StatefulWidget {
   const AdminUsersTab({super.key});
 
@@ -2121,7 +2191,41 @@ class _AdminUsersTabState extends State<AdminUsersTab> {
   final _passCtrl = TextEditingController();
   String? _selectedDept;
   String _selectedRole = 'employee';
+  File? _profileImage;
   bool _creating = false;
+
+  Future<void> _pickUserPhoto(ImageSource source) async {
+    final picked = await ImagePicker().pickImage(source: source);
+    if (picked != null) {
+      setState(() => _profileImage = File(picked.path));
+    }
+  }
+
+  Future<void> _updateExistingUserPhoto(DocumentSnapshot userDoc) async {
+    final picked = await ImagePicker().pickImage(source: ImageSource.gallery);
+    if (picked == null) return;
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Profile photo upload ho rahi hai...')),
+      );
+    }
+    final url = await compressAndUploadImage(
+      File(picked.path),
+      prefix: 'rpam_avatar',
+      maxDim: 512,
+    );
+    if (url != null) {
+      await userDoc.reference.update({'photoUrl': url});
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Profile Photo Updated!'),
+            backgroundColor: Colors.green,
+          ),
+        );
+      }
+    }
+  }
 
   Future<void> _createUser() async {
     if (_nameCtrl.text.isEmpty ||
@@ -2137,6 +2241,16 @@ class _AdminUsersTabState extends State<AdminUsersTab> {
     setState(() => _creating = true);
     FirebaseApp? tempApp;
     try {
+      String uploadedPhotoUrl = '';
+      if (_profileImage != null) {
+        final url = await compressAndUploadImage(
+          _profileImage!,
+          prefix: 'rpam_avatar',
+          maxDim: 512,
+        );
+        if (url != null) uploadedPhotoUrl = url;
+      }
+
       tempApp = await Firebase.initializeApp(
           name: 'TempCreate', options: Firebase.app().options);
       final cred = await FirebaseAuth.instanceFor(app: tempApp)
@@ -2153,12 +2267,14 @@ class _AdminUsersTabState extends State<AdminUsersTab> {
         'email': _emailCtrl.text.trim(),
         'department': _selectedDept,
         'role': _selectedRole,
+        'photoUrl': uploadedPhotoUrl,
         'lastDevice': 'Not logged in yet',
         'lastIp': '-',
       });
       _nameCtrl.clear();
       _emailCtrl.clear();
       _passCtrl.clear();
+      setState(() => _profileImage = null);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
@@ -2227,7 +2343,42 @@ class _AdminUsersTabState extends State<AdminUsersTab> {
             'Naya Employee / Accountant Banayein',
             style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
           ),
-          const SizedBox(height: 10),
+          const SizedBox(height: 12),
+          // PROFILE IMAGE PICKER FOR NEW EMPLOYEE / ACCOUNTANT
+          Center(
+            child: Column(
+              children: [
+                CircleAvatar(
+                  radius: 40,
+                  backgroundColor: Colors.green.shade100,
+                  backgroundImage: _profileImage != null
+                      ? FileImage(_profileImage!)
+                      : null,
+                  child: _profileImage == null
+                      ? const Icon(Icons.person_add_alt_1,
+                          size: 38, color: Color(0xFF1B5E20))
+                      : null,
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    OutlinedButton.icon(
+                      onPressed: () => _pickUserPhoto(ImageSource.camera),
+                      icon: const Icon(Icons.camera_alt, size: 16),
+                      label: const Text('Camera Photo'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: () => _pickUserPhoto(ImageSource.gallery),
+                      icon: const Icon(Icons.photo_library, size: 16),
+                      label: const Text('Gallery Photo'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
           TextField(
             controller: _nameCtrl,
             decoration: const InputDecoration(
@@ -2283,6 +2434,7 @@ class _AdminUsersTabState extends State<AdminUsersTab> {
           const SizedBox(height: 12),
           SizedBox(
             width: double.infinity,
+            height: 46,
             child: ElevatedButton(
               onPressed: _creating ? null : _createUser,
               child: _creating
@@ -2328,8 +2480,11 @@ class _AdminUsersTabState extends State<AdminUsersTab> {
                 physics: const NeverScrollableScrollPhysics(),
                 itemCount: snap.data!.docs.length,
                 itemBuilder: (context, i) {
-                  final u = snap.data!.docs[i].data() as ExpenseRecord;
+                  final userDoc = snap.data!.docs[i];
+                  final u = userDoc.data() as ExpenseRecord;
                   final dept = (u['department'] ?? '').toString();
+                  final userName = (u['name'] ?? '').toString();
+                  final photoUrl = (u['photoUrl'] ?? '').toString();
                   final lastLogin = u['lastLoginAt'] as Timestamp?;
                   final lastDevice =
                       (u['lastDevice'] ?? 'Not logged in').toString();
@@ -2338,12 +2493,33 @@ class _AdminUsersTabState extends State<AdminUsersTab> {
                   return Card(
                     margin: const EdgeInsets.symmetric(vertical: 5),
                     child: ListTile(
-                      leading: CircleAvatar(
-                        backgroundColor: getDepartmentColor(dept),
-                        child: Icon(getDepartmentIcon(dept),
-                            color: Colors.white, size: 18),
+                      leading: GestureDetector(
+                        onTap: () => _updateExistingUserPhoto(userDoc),
+                        child: Stack(
+                          children: [
+                            buildUserAvatar(
+                              photoUrl: photoUrl,
+                              fallbackName: userName,
+                              bgColor: getDepartmentColor(dept),
+                              radius: 22,
+                            ),
+                            Positioned(
+                              right: 0,
+                              bottom: 0,
+                              child: Container(
+                                padding: const EdgeInsets.all(2),
+                                decoration: const BoxDecoration(
+                                  color: Colors.white,
+                                  shape: BoxShape.circle,
+                                ),
+                                child: const Icon(Icons.camera_alt,
+                                    size: 12, color: Colors.black87),
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
-                      title: Text('${u['name']} (${u['role']})',
+                      title: Text('$userName (${u['role']})',
                           style: const TextStyle(fontWeight: FontWeight.bold)),
                       subtitle: Text(
                         '$dept | ${u['email']}\nLast Login: ${formatDateTime(lastLogin)}\nDevice: $lastDevice | IP: $lastIp',
@@ -2692,7 +2868,7 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
   }
 }
 
-// ==================== ACCOUNTANT SCREEN (4 TABS) ====================
+// ==================== ACCOUNTANT SCREEN (4 TABS WITH PROFILE PHOTO) ====================
 class AccountantHomeScreen extends StatefulWidget {
   final ExpenseRecord userData;
   const AccountantHomeScreen({super.key, required this.userData});
@@ -2706,6 +2882,10 @@ class _AccountantHomeScreenState extends State<AccountantHomeScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final photoUrl = (widget.userData['photoUrl'] ?? '').toString();
+    final userName = (widget.userData['name'] ?? 'Accounts').toString();
+    final dept = (widget.userData['department'] ?? 'Accounts').toString();
+
     final pages = [
       const AccountantDashboardAndBillsTab(),
       const AdminDepartmentWiseViewTab(),
@@ -2718,7 +2898,25 @@ class _AccountantHomeScreenState extends State<AccountantHomeScreen> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('RPAM Accounts Panel'),
+        titleSpacing: 12,
+        title: Row(
+          children: [
+            buildUserAvatar(
+              photoUrl: photoUrl,
+              fallbackName: userName,
+              bgColor: getDepartmentColor(dept),
+              radius: 17,
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                'RPAM Accounts - $userName',
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 16),
+              ),
+            ),
+          ],
+        ),
         actions: [
           IconButton(
             icon: const Icon(Icons.logout),
