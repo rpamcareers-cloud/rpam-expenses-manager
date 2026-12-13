@@ -26,17 +26,15 @@ jobs:
           flutter create --org com.rpam --project-name expensesmanager temp_app
           rm -rf temp_app/test
 
-          # Auto-detect main.dart location (root or lib/)
           if [ -f "lib/main.dart" ]; then
             cp lib/main.dart temp_app/lib/main.dart
           elif [ -f "main.dart" ]; then
             cp main.dart temp_app/lib/main.dart
           else
-            echo "ERROR: main.dart not found in root or lib/!"
+            echo "ERROR: main.dart not found!"
             exit 1
           fi
 
-          # Auto-detect google-services.json location
           if [ -f "android/app/google-services.json" ]; then
             cp android/app/google-services.json temp_app/android/app/google-services.json
           elif [ -f "google-services.json" ]; then
