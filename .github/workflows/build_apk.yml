@@ -36,6 +36,10 @@ jobs:
             exit 1
           fi
 
+          # Inject automatic build version number & GitHub repo path into main.dart
+          sed -i "s/const int currentAppBuild = 1;/const int currentAppBuild = ${{ github.run_number }};/g" temp_app/lib/main.dart
+          sed -i "s|APKA_GITHUB_REPO_PATH|${{ github.repository }}|g" temp_app/lib/main.dart
+
           if [ -f "android/app/google-services.json" ]; then
             cp android/app/google-services.json temp_app/android/app/google-services.json
           elif [ -f "google-services.json" ]; then
@@ -48,10 +52,9 @@ jobs:
           mkdir -p temp_app/assets
           LOGO_FILE=$(find . -maxdepth 2 \( -iname "*.png" -o -iname "*.jpg" -o -iname "*.jpeg" \) ! -path "./temp_app/*" | head -n 1)
           if [ -n "$LOGO_FILE" ]; then
-            echo "Found logo: $LOGO_FILE"
             cp "$LOGO_FILE" temp_app/assets/logo.png
           else
-            echo "ERROR: Koi bhi logo image (.png/.jpg) repository mein nahi mili!"
+            echo "ERROR: Logo image not found!"
             exit 1
           fi
 
@@ -62,7 +65,7 @@ jobs:
           name: expensesmanager
           description: RPAM Expenses Manager
           publish_to: 'none'
-          version: 1.0.0+1
+          version: 1.0.${{ github.run_number }}+${{ github.run_number }}
           environment:
             sdk: '>=3.5.0 <4.0.0'
           dependencies:
@@ -79,6 +82,7 @@ jobs:
             pdf: ^3.11.1
             excel: ^4.0.6
             share_plus: ^10.1.4
+            url_launcher: ^6.3.1
           dev_dependencies:
             flutter_launcher_icons: ^0.14.1
           flutter_launcher_icons:
@@ -163,6 +167,15 @@ jobs:
           flutter analyze --no-fatal-infos
           flutter build appbundle --release
           flutter build apk --release
+
+      - name: Publish Direct APK Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: RPAM Expenses Manager v1.0.${{ github.run_number }}
+          files: temp_app/build/app/outputs/flutter-apk/app-release.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Upload Release Artifacts
         uses: actions/upload-artifact@v4
