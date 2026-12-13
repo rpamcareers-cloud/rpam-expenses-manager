@@ -412,8 +412,90 @@ Widget buildStatusBadge(String status) {
   );
 }
 
-void showReceiptDialog(BuildContext context, String imageUrl, String title) {
+Future<bool> confirmAndDeleteReceipt(
+  BuildContext context,
+  DocumentReference expenseRef,
+  String title,
+) async {
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: const Row(
+        children: [
+          Icon(Icons.delete_forever, color: Colors.red),
+          SizedBox(width: 8),
+          Expanded(child: Text('Delete Receipt')),
+        ],
+      ),
+      content: Text(
+        'Kya aap "$title" ki receipt permanently delete karna chahte hain?\n\nExpense entry safe rahegi, sirf receipt photo remove hogi.',
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx, false),
+          child: const Text('Cancel'),
+        ),
+        ElevatedButton.icon(
+          style: ElevatedButton.styleFrom(
+            backgroundColor: Colors.red,
+            foregroundColor: Colors.white,
+          ),
+          onPressed: () => Navigator.pop(ctx, true),
+          icon: const Icon(Icons.delete, size: 18),
+          label: const Text('Delete'),
+        ),
+      ],
+    ),
+  );
+
+  if (confirmed != true) return false;
+
+  try {
+    final currentUser = FirebaseAuth.instance.currentUser;
+    await expenseRef.update({
+      'receiptUrl': '',
+      'receiptDeletedAt': FieldValue.serverTimestamp(),
+      'receiptDeletedBy': currentUser?.email ?? currentUser?.uid ?? 'admin',
+    });
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Receipt successfully delete kar di gayi!'),
+          backgroundColor: Colors.green,
+        ),
+      );
+    }
+    return true;
+  } catch (e) {
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Receipt delete error: $e'),
+          backgroundColor: Colors.red,
+        ),
+      );
+    }
+    return false;
+  }
+}
+
+void showReceiptDialog(
+  BuildContext context,
+  String imageUrl,
+  String title, {
+  DocumentReference? expenseRef,
+  bool canDelete = false,
+}) {
+  final trimmedUrl = imageUrl.trim();
+  if (trimmedUrl.isEmpty) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+          content: Text('Is expense ke liye koi receipt available nahi hai.')),
+    );
+    return;
+  }
   bool downloading = false;
+  bool deleting = false;
   showDialog(
     context: context,
     builder: (ctx) => StatefulBuilder(
@@ -426,7 +508,7 @@ void showReceiptDialog(BuildContext context, String imageUrl, String title) {
               constraints: const BoxConstraints(maxHeight: 380),
               child: InteractiveViewer(
                 child: Image.network(
-                  imageUrl,
+                  trimmedUrl,
                   loadingBuilder: (c, child, prog) => prog == null
                       ? child
                       : const Padding(
@@ -439,23 +521,48 @@ void showReceiptDialog(BuildContext context, String imageUrl, String title) {
               ),
             ),
             const SizedBox(height: 12),
-            if (downloading) const LinearProgressIndicator(),
+            if (downloading || deleting) const LinearProgressIndicator(),
           ],
         ),
         actions: [
+          if (canDelete && expenseRef != null)
+            TextButton.icon(
+              style: TextButton.styleFrom(foregroundColor: Colors.red),
+              icon: const Icon(Icons.delete_outline, size: 18),
+              label: const Text('Delete'),
+              onPressed: (downloading || deleting)
+                  ? null
+                  : () async {
+                      setDialogState(() => deleting = true);
+                      final deleted = await confirmAndDeleteReceipt(
+                        context,
+                        expenseRef,
+                        title,
+                      );
+                      if (deleted && ctx.mounted) {
+                        Navigator.pop(ctx);
+                      } else if (ctx.mounted) {
+                        setDialogState(() => deleting = false);
+                      }
+                    },
+            ),
           TextButton(
-            onPressed: () => Navigator.pop(ctx),
+            onPressed:
+                (downloading || deleting) ? null : () => Navigator.pop(ctx),
             child: const Text('Close'),
           ),
           ElevatedButton.icon(
             icon: const Icon(Icons.download),
             label: const Text('Download / Share'),
-            onPressed: downloading
+            onPressed: (downloading || deleting)
                 ? null
                 : () async {
                     setDialogState(() => downloading = true);
                     try {
-                      final response = await http.get(Uri.parse(imageUrl));
+                      final response = await http.get(Uri.parse(trimmedUrl));
+                      if (response.statusCode != 200) {
+                        throw Exception('HTTP ${response.statusCode}');
+                      }
                       final dir = await getTemporaryDirectory();
                       final cleanName =
                           title.replaceAll(RegExp(r'[^a-zA-Z0-9]'), '_');
@@ -473,7 +580,9 @@ void showReceiptDialog(BuildContext context, String imageUrl, String title) {
                         );
                       }
                     } finally {
-                      setDialogState(() => downloading = false);
+                      if (ctx.mounted) {
+                        setDialogState(() => downloading = false);
+                      }
                     }
                   },
           ),
@@ -1337,6 +1446,7 @@ class _PersonalExpenseSectionState extends State<PersonalExpenseSection> {
                     final d = docs[i].data() as ExpenseRecord;
                     final ts = d['createdAt'] as Timestamp?;
                     final reason = (d['rejectionReason'] ?? '').toString();
+                    final receiptUrl = (d['receiptUrl'] ?? '').toString().trim();
                     return Card(
                       child: Padding(
                         padding: const EdgeInsets.all(10),
@@ -1354,15 +1464,25 @@ class _PersonalExpenseSectionState extends State<PersonalExpenseSection> {
                                         fontSize: 15),
                                   ),
                                 ),
-                                IconButton(
-                                  icon: const Icon(Icons.receipt_long,
-                                      color: Colors.green),
-                                  onPressed: () => showReceiptDialog(
-                                    context,
-                                    d['receiptUrl'].toString(),
-                                    d['title'].toString(),
+                                if (receiptUrl.isNotEmpty)
+                                  IconButton(
+                                    icon: const Icon(Icons.receipt_long,
+                                        color: Colors.green),
+                                    onPressed: () => showReceiptDialog(
+                                      context,
+                                      receiptUrl,
+                                      (d['title'] ?? '').toString(),
+                                    ),
+                                  )
+                                else
+                                  const Tooltip(
+                                    message: 'Receipt deleted by Admin',
+                                    child: Padding(
+                                      padding: EdgeInsets.all(8),
+                                      child: Icon(Icons.no_photography_outlined,
+                                          color: Colors.grey, size: 20),
+                                    ),
                                   ),
-                                ),
                               ],
                             ),
                             Text(
@@ -1463,10 +1583,10 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
   Widget build(BuildContext context) {
     final pages = [
       const AdminApprovalsAndDashboardTab(),
-      const AdminDepartmentWiseViewTab(),
+      const AdminDepartmentWiseViewTab(isAdmin: true),
       const AdminDepartmentsTab(),
       const AdminUsersTab(),
-      const AdminReportsTab(),
+      const AdminReportsTab(isAdmin: true),
     ];
 
     return Scaffold(
@@ -1818,6 +1938,8 @@ class _AdminApprovalsAndDashboardTabState
                   final ts = d['createdAt'] as Timestamp?;
                   final dept = (d['department'] ?? '').toString();
                   final reason = (d['rejectionReason'] ?? '').toString();
+                  final receiptUrl = (d['receiptUrl'] ?? '').toString().trim();
+                  final receiptTitle = '${d['department']}_${d['title']}';
 
                   return Card(
                     margin: const EdgeInsets.symmetric(vertical: 6),
@@ -1878,15 +2000,48 @@ class _AdminApprovalsAndDashboardTabState
                             runSpacing: 4,
                             crossAxisAlignment: WrapCrossAlignment.center,
                             children: [
-                              TextButton.icon(
-                                icon: const Icon(Icons.receipt),
-                                label: const Text('View / Download Receipt'),
-                                onPressed: () => showReceiptDialog(
-                                  context,
-                                  d['receiptUrl'].toString(),
-                                  '${d['department']}_${d['title']}',
+                              if (receiptUrl.isNotEmpty) ...[
+                                TextButton.icon(
+                                  icon: const Icon(Icons.receipt),
+                                  label: const Text('View / Download Receipt'),
+                                  onPressed: () => showReceiptDialog(
+                                    context,
+                                    receiptUrl,
+                                    receiptTitle,
+                                    expenseRef: doc.reference,
+                                    canDelete: true,
+                                  ),
                                 ),
-                              ),
+                                TextButton.icon(
+                                  style: TextButton.styleFrom(
+                                      foregroundColor: Colors.red),
+                                  icon: const Icon(Icons.delete_outline,
+                                      size: 18),
+                                  label: const Text('Delete Receipt'),
+                                  onPressed: () => confirmAndDeleteReceipt(
+                                    context,
+                                    doc.reference,
+                                    (d['title'] ?? '').toString(),
+                                  ),
+                                ),
+                              ] else
+                                const Padding(
+                                  padding: EdgeInsets.symmetric(
+                                      horizontal: 8, vertical: 6),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(Icons.no_photography_outlined,
+                                          size: 16, color: Colors.grey),
+                                      SizedBox(width: 4),
+                                      Text(
+                                        'Receipt Deleted',
+                                        style: TextStyle(
+                                            fontSize: 12, color: Colors.grey),
+                                      ),
+                                    ],
+                                  ),
+                                ),
                               if (d['status'] == 'pending_admin') ...[
                                 ElevatedButton(
                                   onPressed: () => doc.reference
@@ -1930,7 +2085,8 @@ class _AdminApprovalsAndDashboardTabState
 
 // ---------- TAB 2: DEPARTMENT-WISE ALL REQUESTS & RECEIPT DOWNLOAD ----------
 class AdminDepartmentWiseViewTab extends StatefulWidget {
-  const AdminDepartmentWiseViewTab({super.key});
+  final bool isAdmin;
+  const AdminDepartmentWiseViewTab({super.key, this.isAdmin = false});
 
   @override
   State<AdminDepartmentWiseViewTab> createState() =>
@@ -2039,9 +2195,12 @@ class _AdminDepartmentWiseViewTabState
                         : ListView.builder(
                             itemCount: filtered.length,
                             itemBuilder: (context, i) {
-                              final d = filtered[i].data() as ExpenseRecord;
+                              final doc = filtered[i];
+                              final d = doc.data() as ExpenseRecord;
                               final ts = d['createdAt'] as Timestamp?;
                               final dtStr = formatDateTime(ts);
+                              final receiptUrl =
+                                  (d['receiptUrl'] ?? '').toString().trim();
                               return Card(
                                 margin: const EdgeInsets.symmetric(
                                     horizontal: 12, vertical: 5),
@@ -2055,16 +2214,49 @@ class _AdminDepartmentWiseViewTabState
                                     '${d['userName']} (${d['department']})\n$dtStr | Status: ${d['status']} | Paid: Rs.${d['paidAmount']}',
                                   ),
                                   isThreeLine: true,
-                                  trailing: IconButton(
-                                    icon: const Icon(Icons.download_for_offline,
-                                        color: Colors.green, size: 30),
-                                    tooltip: 'View & Download Receipt',
-                                    onPressed: () => showReceiptDialog(
-                                      context,
-                                      d['receiptUrl'].toString(),
-                                      '${d['department']}_${d['title']}',
-                                    ),
-                                  ),
+                                  trailing: receiptUrl.isNotEmpty
+                                      ? Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            IconButton(
+                                              icon: const Icon(
+                                                  Icons.download_for_offline,
+                                                  color: Colors.green,
+                                                  size: 28),
+                                              tooltip:
+                                                  'View & Download Receipt',
+                                              onPressed: () =>
+                                                  showReceiptDialog(
+                                                context,
+                                                receiptUrl,
+                                                '${d['department']}_${d['title']}',
+                                                expenseRef: doc.reference,
+                                                canDelete: widget.isAdmin,
+                                              ),
+                                            ),
+                                            if (widget.isAdmin)
+                                              IconButton(
+                                                icon: const Icon(
+                                                    Icons.delete_outline,
+                                                    color: Colors.red,
+                                                    size: 24),
+                                                tooltip: 'Delete Receipt',
+                                                onPressed: () =>
+                                                    confirmAndDeleteReceipt(
+                                                  context,
+                                                  doc.reference,
+                                                  (d['title'] ?? '').toString(),
+                                                ),
+                                              ),
+                                          ],
+                                        )
+                                      : const Tooltip(
+                                          message: 'Receipt Deleted',
+                                          child: Icon(
+                                            Icons.no_photography_outlined,
+                                            color: Colors.grey,
+                                          ),
+                                        ),
                                 ),
                               );
                             },
@@ -2556,7 +2748,12 @@ class _AdminUsersTabState extends State<AdminUsersTab> {
 // ---------- TAB 5: REUSABLE REPORTS TAB (USED BY BOTH ADMIN & ACCOUNTANT) ----------
 class AdminReportsTab extends StatefulWidget {
   final String reportPrefix;
-  const AdminReportsTab({super.key, this.reportPrefix = 'Admin'});
+  final bool isAdmin;
+  const AdminReportsTab({
+    super.key,
+    this.reportPrefix = 'Admin',
+    this.isAdmin = false,
+  });
 
   @override
   State<AdminReportsTab> createState() => _AdminReportsTabState();
@@ -2566,11 +2763,13 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
   String _filterType = 'Daily';
   String _selectedDept = 'All';
 
-  List<ExpenseRecord> _filterDocs(List<QueryDocumentSnapshot> docs) {
+  List<QueryDocumentSnapshot> _filterDocSnapshots(
+      List<QueryDocumentSnapshot> docs) {
     final now = DateTime.now();
     final sevenDaysAgo = now.subtract(const Duration(days: 7));
 
-    return docs.map((e) => e.data() as ExpenseRecord).where((d) {
+    return docs.where((doc) {
+      final d = doc.data() as ExpenseRecord;
       if (_selectedDept != 'All' && d['department'] != _selectedDept) {
         return false;
       }
@@ -2711,9 +2910,11 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
           .orderBy('createdAt', descending: true)
           .snapshots(),
       builder: (context, expSnap) {
-        final List<ExpenseRecord> filteredData = expSnap.hasData
-            ? _filterDocs(expSnap.data!.docs)
-            : <ExpenseRecord>[];
+        final List<QueryDocumentSnapshot> filteredDocs = expSnap.hasData
+            ? _filterDocSnapshots(expSnap.data!.docs)
+            : <QueryDocumentSnapshot>[];
+        final List<ExpenseRecord> filteredData =
+            filteredDocs.map((e) => e.data() as ExpenseRecord).toList();
         double totalClaimed = 0;
         double totalPaid = 0;
         for (var d in filteredData) {
@@ -2804,24 +3005,59 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
                             child: Text('Is filter mein koi record nahi hai.'),
                           )
                         : ListView.builder(
-                            itemCount: filteredData.length,
+                            itemCount: filteredDocs.length,
                             itemBuilder: (context, i) {
+                              final doc = filteredDocs[i];
                               final d = filteredData[i];
                               final ts = d['createdAt'] as Timestamp?;
+                              final receiptUrl =
+                                  (d['receiptUrl'] ?? '').toString().trim();
                               return ListTile(
                                 dense: true,
                                 title: Text(
                                     '${d['title']} (${d['department']}) - Rs.${d['amount']}'),
                                 subtitle: Text(
                                     '${d['userName']} | ${formatDateTime(ts)} | ${d['status']}'),
-                                trailing: IconButton(
-                                  icon: const Icon(Icons.receipt, size: 20),
-                                  onPressed: () => showReceiptDialog(
-                                    context,
-                                    d['receiptUrl'].toString(),
-                                    d['title'].toString(),
-                                  ),
-                                ),
+                                trailing: receiptUrl.isNotEmpty
+                                    ? Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          IconButton(
+                                            icon: const Icon(Icons.receipt,
+                                                size: 20),
+                                            tooltip: 'View Receipt',
+                                            onPressed: () => showReceiptDialog(
+                                              context,
+                                              receiptUrl,
+                                              (d['title'] ?? '').toString(),
+                                              expenseRef: doc.reference,
+                                              canDelete: widget.isAdmin,
+                                            ),
+                                          ),
+                                          if (widget.isAdmin)
+                                            IconButton(
+                                              icon: const Icon(
+                                                  Icons.delete_outline,
+                                                  size: 20,
+                                                  color: Colors.red),
+                                              tooltip: 'Delete Receipt',
+                                              onPressed: () =>
+                                                  confirmAndDeleteReceipt(
+                                                context,
+                                                doc.reference,
+                                                (d['title'] ?? '').toString(),
+                                              ),
+                                            ),
+                                        ],
+                                      )
+                                    : const Tooltip(
+                                        message: 'Receipt Deleted',
+                                        child: Icon(
+                                          Icons.no_photography_outlined,
+                                          size: 18,
+                                          color: Colors.grey,
+                                        ),
+                                      ),
                               );
                             },
                           ),
@@ -3202,6 +3438,8 @@ class _AccountantDashboardAndBillsTabState
                     final ts = d['createdAt'] as Timestamp?;
                     final status = d['status'].toString();
                     final dept = (d['department'] ?? '').toString();
+                    final receiptUrl =
+                        (d['receiptUrl'] ?? '').toString().trim();
 
                     return Card(
                       margin: const EdgeInsets.symmetric(vertical: 6),
@@ -3250,15 +3488,26 @@ class _AccountantDashboardAndBillsTabState
                             Wrap(
                               spacing: 8,
                               children: [
-                                TextButton.icon(
-                                  icon: const Icon(Icons.receipt),
-                                  label: const Text('Receipt'),
-                                  onPressed: () => showReceiptDialog(
-                                    context,
-                                    d['receiptUrl'].toString(),
-                                    '${d['department']}_${d['title']}',
+                                if (receiptUrl.isNotEmpty)
+                                  TextButton.icon(
+                                    icon: const Icon(Icons.receipt),
+                                    label: const Text('Receipt'),
+                                    onPressed: () => showReceiptDialog(
+                                      context,
+                                      receiptUrl,
+                                      '${d['department']}_${d['title']}',
+                                    ),
+                                  )
+                                else
+                                  const Padding(
+                                    padding: EdgeInsets.symmetric(
+                                        horizontal: 8, vertical: 6),
+                                    child: Text(
+                                      'No Receipt',
+                                      style: TextStyle(
+                                          fontSize: 12, color: Colors.grey),
+                                    ),
                                   ),
-                                ),
                                 if (status == 'approved_admin') ...[
                                   ElevatedButton.icon(
                                     onPressed: () =>
