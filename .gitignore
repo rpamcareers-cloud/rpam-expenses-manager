@@ -1,0 +1,9 @@
+# Keystores and signing secrets (NEVER commit these!)
+*.jks
+*.keystore
+key.properties
+
+# Local Flutter/CI temporary directories
+temp_app/
+build/
+.dart_tool/
