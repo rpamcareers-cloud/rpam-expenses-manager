@@ -21,7 +21,7 @@ jobs:
           flutter-version: '3.27.4'
           channel: 'stable'
 
-     - name: Create Flutter Project & Copy Assets
+      - name: Create Flutter Project & Copy Assets
         run: |
           flutter create --org com.rpam --project-name expensesmanager temp_app
           rm -rf temp_app/test
