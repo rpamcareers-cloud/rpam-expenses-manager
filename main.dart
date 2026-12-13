@@ -52,6 +52,12 @@ const List<String> expenseCategories = <String>[
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await Firebase.initializeApp();
+  try {
+    FirebaseFirestore.instance.settings = const Settings(
+      persistenceEnabled: true,
+      cacheSizeBytes: Settings.CACHE_SIZE_UNLIMITED,
+    );
+  } catch (_) {}
   runApp(const RpamExpenseApp());
 }
 
@@ -314,48 +320,63 @@ Color getDepartmentColor(String deptName) {
   return colors[deptName.hashCode.abs() % colors.length];
 }
 
-// ==================== LOGIN AUDIT LOGGER (TIME, DEVICE, IP) ====================
+// ==================== LOGIN AUDIT LOGGER (NON-BLOCKING BACKGROUND) ====================
 Future<void> recordUserLoginAudit(User user, ExpenseRecord userData) async {
-  String ipAddress = 'Unavailable';
   try {
-    final res = await http
-        .get(Uri.parse('https://api.ipify.org?format=json'))
-        .timeout(const Duration(seconds: 4));
-    if (res.statusCode == 200) {
-      final map = json.decode(res.body) as ExpenseRecord;
-      ipAddress = (map['ip'] ?? 'Unavailable').toString();
+    String ipAddress = 'Unavailable';
+    try {
+      final res = await http
+          .get(Uri.parse('https://api.ipify.org?format=json'))
+          .timeout(const Duration(seconds: 2));
+      if (res.statusCode == 200) {
+        final map = json.decode(res.body) as ExpenseRecord;
+        ipAddress = (map['ip'] ?? 'Unavailable').toString();
+      }
+    } catch (_) {}
+
+    String deviceInfo = 'Unknown Device';
+    if (kIsWeb) {
+      deviceInfo = 'Web Browser / Laptop';
+    } else {
+      try {
+        deviceInfo =
+            '${Platform.operatingSystem.toUpperCase()} (${Platform.localHostname})';
+      } catch (_) {
+        deviceInfo = 'Mobile Device';
+      }
+    }
+
+    final now = FieldValue.serverTimestamp();
+    await Future.wait([
+      FirebaseFirestore.instance.collection('users').doc(user.uid).update({
+        'lastLoginAt': now,
+        'lastDevice': deviceInfo,
+        'lastIp': ipAddress,
+      }),
+      FirebaseFirestore.instance.collection('login_logs').add({
+        'uid': user.uid,
+        'name': userData['name'] ?? '',
+        'email': userData['email'] ?? user.email ?? '',
+        'role': userData['role'] ?? '',
+        'department': userData['department'] ?? '',
+        'device': deviceInfo,
+        'ipAddress': ipAddress,
+        'loginAt': now,
+      }),
+    ]);
+  } catch (_) {}
+}
+
+Future<void> recordLoginAuditInBackground(User user) async {
+  try {
+    final doc = await FirebaseFirestore.instance
+        .collection('users')
+        .doc(user.uid)
+        .get();
+    if (doc.exists && doc.data() != null) {
+      await recordUserLoginAudit(user, doc.data()!);
     }
   } catch (_) {}
-
-  String deviceInfo = 'Unknown Device';
-  if (kIsWeb) {
-    deviceInfo = 'Web Browser / Laptop';
-  } else {
-    try {
-      deviceInfo =
-          '${Platform.operatingSystem.toUpperCase()} (${Platform.localHostname})';
-    } catch (_) {
-      deviceInfo = 'Mobile Device';
-    }
-  }
-
-  final now = FieldValue.serverTimestamp();
-  await FirebaseFirestore.instance.collection('users').doc(user.uid).update({
-    'lastLoginAt': now,
-    'lastDevice': deviceInfo,
-    'lastIp': ipAddress,
-  });
-
-  await FirebaseFirestore.instance.collection('login_logs').add({
-    'uid': user.uid,
-    'name': userData['name'] ?? '',
-    'email': userData['email'] ?? user.email ?? '',
-    'role': userData['role'] ?? '',
-    'department': userData['department'] ?? '',
-    'device': deviceInfo,
-    'ipAddress': ipAddress,
-    'loginAt': now,
-  });
 }
 
 // ==================== OFFICIAL COLLEGE LETTERHEAD FOR PDF/EXCEL/CSV ====================
@@ -879,7 +900,309 @@ String formatBytesToMb(int bytes) {
   return '${mb.toStringAsFixed(1)} MB';
 }
 
-// ==================== AUTH GATE WITH AUTO-UPDATE CHECK ====================
+// ==================== IN-APP FAST APK UPDATE DIALOG (SINGLE-STEP INSTALL) ====================
+class AppUpdateDialog extends StatefulWidget {
+  final int latestBuild;
+  final String downloadUrl;
+  final int expectedBytes;
+  final String deviceAbi;
+  final String releaseNotes;
+
+  const AppUpdateDialog({
+    super.key,
+    required this.latestBuild,
+    required this.downloadUrl,
+    required this.expectedBytes,
+    required this.deviceAbi,
+    required this.releaseNotes,
+  });
+
+  @override
+  State<AppUpdateDialog> createState() => _AppUpdateDialogState();
+}
+
+class _AppUpdateDialogState extends State<AppUpdateDialog> {
+  bool _downloading = false;
+  bool _readyToInstall = false;
+  double _progress = 0;
+  int _totalBytes = 0;
+  String _statusText = '';
+  String? _errorText;
+  String? _downloadedPath;
+  http.Client? _httpClient;
+
+  @override
+  void initState() {
+    super.initState();
+    _totalBytes = widget.expectedBytes;
+    _checkCachedApk();
+  }
+
+  @override
+  void dispose() {
+    _httpClient?.close();
+    super.dispose();
+  }
+
+  Future<File> _getTargetApkFile() async {
+    final dir = await getTemporaryDirectory();
+    return File('${dir.path}/rpam_update_build_${widget.latestBuild}.apk');
+  }
+
+  Future<void> _cleanupOldCachedApks(Directory dir, String keepName) async {
+    try {
+      await for (final entity in dir.list()) {
+        if (entity is File) {
+          final name = entity.path.split(Platform.pathSeparator).last;
+          if (name.startsWith('rpam_update_build_') &&
+              name.endsWith('.apk') &&
+              name != keepName) {
+            await entity.delete();
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _checkCachedApk() async {
+    try {
+      final file = await _getTargetApkFile();
+      if (await file.exists()) {
+        final len = await file.length();
+        final validSize = widget.expectedBytes > 0
+            ? len == widget.expectedBytes
+            : len > 5 * 1024 * 1024;
+        if (validSize && mounted) {
+          setState(() {
+            _downloadedPath = file.path;
+            _readyToInstall = true;
+            _totalBytes = len;
+            _progress = 1.0;
+            _statusText =
+                'Update already downloaded (${formatBytesToMb(len)}). Tap Install Now.';
+          });
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _installApk(String path) async {
+    setState(() {
+      _errorText = null;
+      _statusText = 'Opening Android installer...';
+    });
+    final res = await OpenFilex.open(
+      path,
+      type: 'application/vnd.android.package-archive',
+    );
+    if (!mounted) return;
+    if (res.type != ResultType.done) {
+      setState(() {
+        _errorText =
+            'Installer could not start (${res.message}). If Android asked for "Install unknown apps" permission, enable it and tap Install Now again — no re-download needed.';
+      });
+    } else {
+      setState(() {
+        _statusText =
+            'Installer opened. If Android asked for install permission first, tap Install Now again (already downloaded).';
+      });
+    }
+  }
+
+  Future<void> _downloadAndInstall() async {
+    if (_readyToInstall && _downloadedPath != null) {
+      await _installApk(_downloadedPath!);
+      return;
+    }
+
+    setState(() {
+      _downloading = true;
+      _errorText = null;
+      _progress = 0;
+      _statusText = 'Connecting to update server...';
+    });
+
+    final client = http.Client();
+    _httpClient = client;
+    IOSink? sink;
+    File? partFile;
+
+    try {
+      final targetFile = await _getTargetApkFile();
+      unawaited(
+        _cleanupOldCachedApks(
+          targetFile.parent,
+          'rpam_update_build_${widget.latestBuild}.apk',
+        ),
+      );
+
+      partFile = File('${targetFile.path}.part');
+      if (await partFile.exists()) {
+        await partFile.delete();
+      }
+
+      final req = http.Request('GET', Uri.parse(widget.downloadUrl));
+      final streamedRes =
+          await client.send(req).timeout(const Duration(seconds: 20));
+      if (streamedRes.statusCode != 200) {
+        throw Exception('Server returned HTTP ${streamedRes.statusCode}');
+      }
+
+      final contentLength = streamedRes.contentLength ?? widget.expectedBytes;
+      if (mounted) {
+        setState(() {
+          _totalBytes = contentLength > 0 ? contentLength : widget.expectedBytes;
+          _statusText = 'Downloading compact update...';
+        });
+      }
+
+      sink = partFile.openWrite();
+      int received = 0;
+      final sw = Stopwatch()..start();
+      int lastUiUpdateMs = 0;
+
+      await for (final chunk in streamedRes.stream) {
+        sink.add(chunk);
+        received += chunk.length;
+        final elapsedMs = sw.elapsedMilliseconds;
+        if (elapsedMs - lastUiUpdateMs >= 150 && mounted) {
+          lastUiUpdateMs = elapsedMs;
+          final speedMbps = elapsedMs > 0
+              ? (received / (1024 * 1024)) / (elapsedMs / 1000.0)
+              : 0.0;
+          setState(() {
+            _progress =
+                _totalBytes > 0 ? (received / _totalBytes).clamp(0.0, 1.0) : 0.0;
+            final pct = (_progress * 100).toStringAsFixed(0);
+            _statusText = _totalBytes > 0
+                ? 'Downloading $pct% (${formatBytesToMb(received)} / ${formatBytesToMb(_totalBytes)}) • ${speedMbps.toStringAsFixed(1)} MB/s'
+                : 'Downloaded ${formatBytesToMb(received)} • ${speedMbps.toStringAsFixed(1)} MB/s';
+          });
+        }
+      }
+
+      await sink.flush();
+      await sink.close();
+      sink = null;
+
+      if (await targetFile.exists()) {
+        await targetFile.delete();
+      }
+      await partFile.rename(targetFile.path);
+      partFile = null;
+
+      if (!mounted) return;
+      setState(() {
+        _downloading = false;
+        _readyToInstall = true;
+        _downloadedPath = targetFile.path;
+        _progress = 1.0;
+        _statusText = 'Download complete! Launching installer...';
+      });
+
+      await _installApk(targetFile.path);
+    } catch (e) {
+      try {
+        await sink?.close();
+        if (partFile != null && await partFile.exists()) {
+          await partFile.delete();
+        }
+      } catch (_) {}
+      if (mounted) {
+        setState(() {
+          _downloading = false;
+          _errorText = 'Download error: $e';
+          _statusText = '';
+        });
+      }
+    } finally {
+      client.close();
+      _httpClient = null;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final sizeLabel = formatBytesToMb(_totalBytes);
+    final sizeLine = sizeLabel.isNotEmpty
+        ? 'Compact Size: $sizeLabel (${widget.deviceAbi})'
+        : 'Architecture: ${widget.deviceAbi}';
+
+    return AlertDialog(
+      title: const Row(
+        children: [
+          Icon(Icons.system_update, color: Color(0xFF1B5E20)),
+          SizedBox(width: 8),
+          Expanded(child: Text('App Update Available')),
+        ],
+      ),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'Build #${widget.latestBuild} is ready ($sizeLine).',
+            style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            widget.releaseNotes,
+            style: const TextStyle(fontSize: 12.5, color: Colors.black87),
+          ),
+          if (_downloading || _statusText.isNotEmpty) ...[
+            const SizedBox(height: 14),
+            LinearProgressIndicator(
+              value: _downloading && _totalBytes <= 0 ? null : _progress,
+              minHeight: 8,
+              borderRadius: BorderRadius.circular(6),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              _statusText,
+              style: const TextStyle(fontSize: 11.5, color: Colors.black54),
+            ),
+          ],
+          if (_errorText != null) ...[
+            const SizedBox(height: 10),
+            Text(
+              _errorText!,
+              style: const TextStyle(fontSize: 11.5, color: Colors.red),
+            ),
+          ],
+        ],
+      ),
+      actions: [
+        if (_errorText != null)
+          TextButton(
+            onPressed: () async {
+              final uri = Uri.parse(widget.downloadUrl);
+              await launchUrl(uri, mode: LaunchMode.externalApplication);
+            },
+            child: const Text('Browser'),
+          ),
+        TextButton(
+          onPressed: () {
+            _httpClient?.close();
+            Navigator.pop(context);
+          },
+          child: Text(_downloading ? 'Cancel' : 'Later'),
+        ),
+        FilledButton.icon(
+          icon: Icon(_readyToInstall ? Icons.install_mobile : Icons.download,
+              size: 18),
+          label: Text(_downloading
+              ? 'Downloading...'
+              : _readyToInstall
+                  ? 'Install Now'
+                  : 'Download & Install'),
+          onPressed: _downloading ? null : _downloadAndInstall,
+        ),
+      ],
+    );
+  }
+}
+
+// ==================== AUTH GATE WITH FAST CACHED PROFILE & AUTO-UPDATE CHECK ====================
 class AuthGate extends StatefulWidget {
   const AuthGate({super.key});
 
@@ -888,26 +1211,51 @@ class AuthGate extends StatefulWidget {
 }
 
 class _AuthGateState extends State<AuthGate> {
+  bool _updateCheckStarted = false;
+  String? _cachedUid;
+  Stream<DocumentSnapshot>? _userDocStream;
+
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _checkForAppUpdate());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!_updateCheckStarted) {
+        _updateCheckStarted = true;
+        unawaited(_checkForAppUpdate());
+      }
+    });
+  }
+
+  Stream<DocumentSnapshot> _getUserStream(String uid) {
+    if (_cachedUid != uid || _userDocStream == null) {
+      _cachedUid = uid;
+      _userDocStream = FirebaseFirestore.instance
+          .collection('users')
+          .doc(uid)
+          .snapshots();
+    }
+    return _userDocStream!;
   }
 
   Future<void> _checkForAppUpdate() async {
     try {
       int latestBuild = currentAppBuild;
       String downloadUrl = '';
-      String downloadSizeLabel = '';
+      int expectedBytes = 0;
       final deviceAbi = getCurrentAndroidAbi();
       String releaseNotes =
           'A new version of RPAM Expenses Manager with improvements is available.';
 
-      final cfgDoc = await FirebaseFirestore.instance
-          .collection('app_config')
-          .doc('version')
-          .get();
-      if (cfgDoc.exists && cfgDoc.data() != null) {
+      DocumentSnapshot<Map<String, dynamic>>? cfgDoc;
+      try {
+        cfgDoc = await FirebaseFirestore.instance
+            .collection('app_config')
+            .doc('version')
+            .get()
+            .timeout(const Duration(seconds: 3));
+      } catch (_) {}
+
+      if (cfgDoc != null && cfgDoc.exists && cfgDoc.data() != null) {
         final data = cfgDoc.data()!;
         latestBuild =
             ((data['latest_build'] ?? currentAppBuild) as num).toInt();
@@ -918,11 +1266,12 @@ class _AuthGateState extends State<AuthGate> {
                 : 'apk_url_arm64';
         downloadUrl =
             (data[abiField] ?? data['apk_url'] ?? '').toString().trim();
+        expectedBytes = ((data['apk_size'] ?? 0) as num).toInt();
         releaseNotes = (data['notes'] ?? releaseNotes).toString();
       } else {
         final res = await http
             .get(Uri.parse(githubLatestReleaseUrl))
-            .timeout(const Duration(seconds: 5));
+            .timeout(const Duration(seconds: 4));
         if (res.statusCode == 200) {
           final map = json.decode(res.body) as ExpenseRecord;
           final tag = (map['tag_name'] ?? '').toString().trim();
@@ -947,48 +1296,26 @@ class _AuthGateState extends State<AuthGate> {
               }
             }
 
-            final selectedAsset =
-                matchedAbiAsset ?? fallbackApkAsset ?? (assets.first as ExpenseRecord);
+            final selectedAsset = matchedAbiAsset ??
+                fallbackApkAsset ??
+                (assets.first as ExpenseRecord);
             downloadUrl =
                 (selectedAsset['browser_download_url'] ?? '').toString();
-            final assetSize = ((selectedAsset['size'] ?? 0) as num).toInt();
-            downloadSizeLabel = formatBytesToMb(assetSize);
+            expectedBytes = ((selectedAsset['size'] ?? 0) as num).toInt();
           }
         }
       }
 
       if (latestBuild > currentAppBuild && downloadUrl.isNotEmpty && mounted) {
-        final sizeLine = downloadSizeLabel.isNotEmpty
-            ? '\nCompact Download: $downloadSizeLabel ($deviceAbi)'
-            : '';
         showDialog(
           context: context,
           barrierDismissible: false,
-          builder: (ctx) => AlertDialog(
-            title: const Row(
-              children: [
-                Icon(Icons.system_update, color: Color(0xFF1B5E20)),
-                SizedBox(width: 8),
-                Text('App Update Available'),
-              ],
-            ),
-            content: Text(
-              'A new version (Build #$latestBuild) is ready.$sizeLine\n\n$releaseNotes',
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx),
-                child: const Text('Later'),
-              ),
-              ElevatedButton.icon(
-                icon: const Icon(Icons.download),
-                label: const Text('Update Now'),
-                onPressed: () async {
-                  final uri = Uri.parse(downloadUrl);
-                  await launchUrl(uri, mode: LaunchMode.externalApplication);
-                },
-              ),
-            ],
+          builder: (_) => AppUpdateDialog(
+            latestBuild: latestBuild,
+            downloadUrl: downloadUrl,
+            expectedBytes: expectedBytes,
+            deviceAbi: deviceAbi,
+            releaseNotes: releaseNotes,
           ),
         );
       }
@@ -1004,16 +1331,17 @@ class _AuthGateState extends State<AuthGate> {
           return const Scaffold(
               body: Center(child: CircularProgressIndicator()));
         }
-        if (!snapshot.hasData || snapshot.data == null) {
+        final user = snapshot.data;
+        if (user == null) {
+          _cachedUid = null;
+          _userDocStream = null;
           return const LoginScreen();
         }
-        return FutureBuilder<DocumentSnapshot>(
-          future: FirebaseFirestore.instance
-              .collection('users')
-              .doc(snapshot.data!.uid)
-              .get(),
+        return StreamBuilder<DocumentSnapshot>(
+          stream: _getUserStream(user.uid),
           builder: (context, userDoc) {
-            if (userDoc.connectionState == ConnectionState.waiting) {
+            if (userDoc.connectionState == ConnectionState.waiting &&
+                !userDoc.hasData) {
               return const Scaffold(
                   body: Center(child: CircularProgressIndicator()));
             }
@@ -1097,19 +1425,15 @@ class _LoginScreenState extends State<LoginScreen> {
         email: email,
         password: password,
       );
-      await SavedCredentialsHelper.save(
-        email: email,
-        password: password,
-        remember: _rememberMe,
+      unawaited(
+        SavedCredentialsHelper.save(
+          email: email,
+          password: password,
+          remember: _rememberMe,
+        ),
       );
       if (cred.user != null) {
-        final doc = await FirebaseFirestore.instance
-            .collection('users')
-            .doc(cred.user!.uid)
-            .get();
-        if (doc.exists && doc.data() != null) {
-          await recordUserLoginAudit(cred.user!, doc.data()!);
-        }
+        unawaited(recordLoginAuditInBackground(cred.user!));
       }
     } on FirebaseAuthException catch (e) {
       if (mounted) {
