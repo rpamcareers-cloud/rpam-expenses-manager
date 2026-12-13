@@ -31,10 +31,11 @@ jobs:
           rm -rf temp_app/test
           cp google-services.json temp_app/android/app/google-services.json
 
-      - name: Write Clean main.dart Directly
+      
+      - name: Copy Latest Repository main.dart
         working-directory: temp_app
         run: |
-          cat << 'DART_EOF' > lib/main.dart
+          cp ../lib/main.dart lib/main.dart
           import 'dart:convert';
           import 'dart:io';
           import 'package:cloud_firestore/cloud_firestore.dart';
