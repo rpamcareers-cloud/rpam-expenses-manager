@@ -824,7 +824,7 @@ jobs:
                     StreamBuilder<QuerySnapshot>(
                       stream: FirebaseFirestore.instance.collection('departments').orderBy('name').snapshots(),
                       builder: (context, snap) {
-                        final depts = ['All', ...(snap.data?.docs.map((d) => d['name'].toString()).toList() ?? [])];
+                        final List<String> depts = ['All', ...(snap.data?.docs.map((d) => d['name'].toString()).toList() ?? <String>[])];
                         return DropdownButtonFormField<String>(
                           value: depts.contains(_selectedDept) ? _selectedDept : 'All',
                           decoration: const InputDecoration(labelText: 'Filter by Department', border: OutlineInputBorder()),
