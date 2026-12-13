@@ -2,24 +2,32 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi' show Abi;
 import 'dart:io';
+import 'dart:typed_data';
+import 'package:archive/archive.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:excel/excel.dart' as xl;
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show rootBundle;
+import 'package:flutter/services.dart' show HardwareKeyboard, KeyEvent, rootBundle;
 import 'package:flutter_image_compress/flutter_image_compress.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
 import 'package:intl/intl.dart';
+import 'package:open_filex/open_filex.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
+import 'package:printing/printing.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 typedef ExpenseRecord = Map<String, dynamic>;
+
+final GlobalKey<ScaffoldMessengerState> rootScaffoldMessengerKey =
+    GlobalKey<ScaffoldMessengerState>();
 
 const String cloudinaryCloudName = "gkzl6iaj";
 const String cloudinaryUploadPreset = "lj2fcpqk";
@@ -46,6 +54,53 @@ void main() async {
   runApp(const RpamExpenseApp());
 }
 
+// ==================== SECURE CREDENTIAL STORAGE ====================
+class SavedCredentialsHelper {
+  static const _storage = FlutterSecureStorage(
+    aOptions: AndroidOptions(encryptedSharedPreferences: true),
+  );
+  static const _kEmail = 'rpam_saved_email';
+  static const _kPassword = 'rpam_saved_password';
+  static const _kRemember = 'rpam_remember_me';
+
+  static Future<({String email, String password, bool remember})> load() async {
+    try {
+      final email = (await _storage.read(key: _kEmail)) ?? '';
+      final password = (await _storage.read(key: _kPassword)) ?? '';
+      final rememberStr = await _storage.read(key: _kRemember);
+      final remember = rememberStr == null ? true : rememberStr == 'true';
+      return (email: email, password: password, remember: remember);
+    } catch (_) {
+      return (email: '', password: '', remember: true);
+    }
+  }
+
+  static Future<void> save({
+    required String email,
+    required String password,
+    required bool remember,
+  }) async {
+    try {
+      await _storage.write(key: _kRemember, value: remember.toString());
+      if (remember) {
+        await _storage.write(key: _kEmail, value: email);
+        await _storage.write(key: _kPassword, value: password);
+      } else {
+        await _storage.delete(key: _kEmail);
+        await _storage.delete(key: _kPassword);
+      }
+    } catch (_) {}
+  }
+
+  static Future<void> clear() async {
+    try {
+      await _storage.delete(key: _kEmail);
+      await _storage.delete(key: _kPassword);
+      await _storage.write(key: _kRemember, value: 'false');
+    } catch (_) {}
+  }
+}
+
 // ==================== AUTO-LOGOUT INACTIVITY WRAPPER ====================
 class InactivityWrapper extends StatefulWidget {
   final Widget child;
@@ -60,26 +115,63 @@ class InactivityWrapper extends StatefulWidget {
   State<InactivityWrapper> createState() => _InactivityWrapperState();
 }
 
-class _InactivityWrapperState extends State<InactivityWrapper> {
+class _InactivityWrapperState extends State<InactivityWrapper>
+    with WidgetsBindingObserver {
   Timer? _idleTimer;
+  DateTime _lastActivity = DateTime.now();
 
   @override
   void initState() {
     super.initState();
-    _resetTimer();
+    WidgetsBinding.instance.addObserver(this);
+    HardwareKeyboard.instance.addHandler(_onKeyEvent);
+    _recordActivity();
   }
 
-  void _resetTimer() {
+  bool _onKeyEvent(KeyEvent event) {
+    _recordActivity();
+    return false;
+  }
+
+  void _recordActivity() {
+    _lastActivity = DateTime.now();
+    _scheduleTimer(widget.timeout);
+  }
+
+  void _scheduleTimer(Duration duration) {
     _idleTimer?.cancel();
-    _idleTimer = Timer(widget.timeout, () async {
-      if (FirebaseAuth.instance.currentUser != null) {
-        await FirebaseAuth.instance.signOut();
+    _idleTimer = Timer(duration, _handleTimeout);
+  }
+
+  Future<void> _handleTimeout() async {
+    if (FirebaseAuth.instance.currentUser != null) {
+      await FirebaseAuth.instance.signOut();
+      rootScaffoldMessengerKey.currentState?.showSnackBar(
+        const SnackBar(
+          content: Text(
+              'You have been logged out automatically due to inactivity.'),
+          backgroundColor: Colors.orange,
+        ),
+      );
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      final elapsed = DateTime.now().difference(_lastActivity);
+      if (elapsed >= widget.timeout) {
+        _handleTimeout();
+      } else {
+        _scheduleTimer(widget.timeout - elapsed);
       }
-    });
+    }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    HardwareKeyboard.instance.removeHandler(_onKeyEvent);
     _idleTimer?.cancel();
     super.dispose();
   }
@@ -88,8 +180,9 @@ class _InactivityWrapperState extends State<InactivityWrapper> {
   Widget build(BuildContext context) {
     return Listener(
       behavior: HitTestBehavior.translucent,
-      onPointerDown: (_) => _resetTimer(),
-      onPointerMove: (_) => _resetTimer(),
+      onPointerDown: (_) => _recordActivity(),
+      onPointerMove: (_) => _recordActivity(),
+      onPointerSignal: (_) => _recordActivity(),
       child: widget.child,
     );
   }
@@ -104,12 +197,16 @@ class RpamExpenseApp extends StatelessWidget {
       timeout: const Duration(minutes: 10),
       child: MaterialApp(
         title: 'RPAM Expenses Manager',
+        scaffoldMessengerKey: rootScaffoldMessengerKey,
         debugShowCheckedModeBanner: false,
         theme: ThemeData(
           colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF1B5E20)),
           useMaterial3: true,
+          scaffoldBackgroundColor: const Color(0xFFF6F8F6),
           cardTheme: CardThemeData(
-            elevation: 2,
+            elevation: 1.5,
+            color: Colors.white,
+            surfaceTintColor: Colors.white,
             shape:
                 RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
           ),
@@ -429,7 +526,7 @@ Future<bool> confirmAndDeleteReceipt(
         ],
       ),
       content: Text(
-        'Kya aap "$title" ki receipt permanently delete karna chahte hain?\n\nExpense entry safe rahegi, sirf receipt photo remove hogi.',
+        'Are you sure you want to permanently delete the receipt for "$title"?\n\nThe expense record will remain intact; only the receipt image will be removed.',
       ),
       actions: [
         TextButton(
@@ -461,7 +558,7 @@ Future<bool> confirmAndDeleteReceipt(
     if (context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Receipt successfully delete kar di gayi!'),
+          content: Text('Receipt deleted successfully.'),
           backgroundColor: Colors.green,
         ),
       );
@@ -491,7 +588,7 @@ void showReceiptDialog(
   if (trimmedUrl.isEmpty) {
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(
-          content: Text('Is expense ke liye koi receipt available nahi hai.')),
+          content: Text('No receipt is available for this expense.')),
     );
     return;
   }
@@ -517,7 +614,7 @@ void showReceiptDialog(
                           child: CircularProgressIndicator(),
                         ),
                   errorBuilder: (c, e, s) =>
-                      const Text('Receipt load nahi ho payi'),
+                      const Text('Unable to load receipt image.'),
                 ),
               ),
             ),
@@ -803,7 +900,7 @@ class _AuthGateState extends State<AuthGate> {
       String downloadSizeLabel = '';
       final deviceAbi = getCurrentAndroidAbi();
       String releaseNotes =
-          'RPAM Expenses Manager ka naya version aur improvements available hain.';
+          'A new version of RPAM Expenses Manager with improvements is available.';
 
       final cfgDoc = await FirebaseFirestore.instance
           .collection('app_config')
@@ -875,7 +972,7 @@ class _AuthGateState extends State<AuthGate> {
               ],
             ),
             content: Text(
-              'New Version (Build #$latestBuild) ready hai.$sizeLine\n\n$releaseNotes',
+              'A new version (Build #$latestBuild) is ready.$sizeLine\n\n$releaseNotes',
             ),
             actions: [
               TextButton(
@@ -949,13 +1046,60 @@ class _LoginScreenState extends State<LoginScreen> {
   final _passCtrl = TextEditingController();
   bool _loading = false;
   bool _obscure = true;
+  bool _rememberMe = true;
+  bool _hasSavedCredentials = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadSavedCredentials();
+  }
+
+  Future<void> _loadSavedCredentials() async {
+    final saved = await SavedCredentialsHelper.load();
+    if (!mounted) return;
+    setState(() {
+      _rememberMe = saved.remember;
+      if (saved.email.isNotEmpty) {
+        _emailCtrl.text = saved.email;
+      }
+      if (saved.password.isNotEmpty) {
+        _passCtrl.text = saved.password;
+      }
+      _hasSavedCredentials =
+          saved.email.isNotEmpty || saved.password.isNotEmpty;
+    });
+  }
+
+  @override
+  void dispose() {
+    _emailCtrl.dispose();
+    _passCtrl.dispose();
+    super.dispose();
+  }
 
   Future<void> _login() async {
+    final email = _emailCtrl.text.trim();
+    final password = _passCtrl.text.trim();
+    if (email.isEmpty || password.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Please enter both Email ID and Password.'),
+          backgroundColor: Colors.red,
+        ),
+      );
+      return;
+    }
     setState(() => _loading = true);
     try {
       final cred = await FirebaseAuth.instance.signInWithEmailAndPassword(
-        email: _emailCtrl.text.trim(),
-        password: _passCtrl.text.trim(),
+        email: email,
+        password: password,
+      );
+      await SavedCredentialsHelper.save(
+        email: email,
+        password: password,
+        remember: _rememberMe,
       );
       if (cred.user != null) {
         final doc = await FirebaseFirestore.instance
@@ -970,7 +1114,7 @@ class _LoginScreenState extends State<LoginScreen> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(e.message ?? 'Login Failed'),
+            content: Text(e.message ?? 'Login failed. Please check credentials.'),
             backgroundColor: Colors.red,
           ),
         );
@@ -986,62 +1130,119 @@ class _LoginScreenState extends State<LoginScreen> {
       body: Center(
         child: SingleChildScrollView(
           padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Image.asset('assets/logo.png', height: 105),
-              const SizedBox(height: 12),
-              const Text(
-                'RPAM Expenses Manager',
-                style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
-              ),
-              const Text(
-                'Ramrao Patil Ayurved Mahavidyalaya & Rugnalaya',
-                style: TextStyle(fontSize: 12, color: Colors.black54),
-                textAlign: TextAlign.center,
-              ),
-              const SizedBox(height: 24),
-              TextField(
-                controller: _emailCtrl,
-                keyboardType: TextInputType.emailAddress,
-                decoration: const InputDecoration(
-                  labelText: 'Email ID',
-                  prefixIcon: Icon(Icons.email_outlined),
-                  border: OutlineInputBorder(),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 420),
+            child: Card(
+              elevation: 2,
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Image.asset('assets/logo.png', height: 96),
+                    const SizedBox(height: 12),
+                    const Text(
+                      'RPAM Expenses Manager',
+                      style:
+                          TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
+                    ),
+                    const SizedBox(height: 4),
+                    const Text(
+                      'Ramrao Patil Ayurved Mahavidyalaya & Rugnalaya',
+                      style: TextStyle(fontSize: 12, color: Colors.black54),
+                      textAlign: TextAlign.center,
+                    ),
+                    const SizedBox(height: 24),
+                    TextField(
+                      controller: _emailCtrl,
+                      keyboardType: TextInputType.emailAddress,
+                      textInputAction: TextInputAction.next,
+                      decoration: const InputDecoration(
+                        labelText: 'User ID (Email)',
+                        prefixIcon: Icon(Icons.email_outlined),
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    TextField(
+                      controller: _passCtrl,
+                      obscureText: _obscure,
+                      onSubmitted: (_) => _loading ? null : _login(),
+                      decoration: InputDecoration(
+                        labelText: 'Password',
+                        prefixIcon: const Icon(Icons.lock_outline),
+                        suffixIcon: IconButton(
+                          icon: Icon(_obscure
+                              ? Icons.visibility
+                              : Icons.visibility_off),
+                          onPressed: () => setState(() => _obscure = !_obscure),
+                        ),
+                        border: const OutlineInputBorder(),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: CheckboxListTile(
+                            value: _rememberMe,
+                            contentPadding: EdgeInsets.zero,
+                            controlAffinity: ListTileControlAffinity.leading,
+                            dense: true,
+                            title: const Text(
+                              'Remember User ID & Password',
+                              style: TextStyle(fontSize: 13),
+                            ),
+                            onChanged: (v) =>
+                                setState(() => _rememberMe = v ?? true),
+                          ),
+                        ),
+                        if (_hasSavedCredentials)
+                          TextButton(
+                            onPressed: () async {
+                              await SavedCredentialsHelper.clear();
+                              if (!mounted) return;
+                              setState(() {
+                                _emailCtrl.clear();
+                                _passCtrl.clear();
+                                _rememberMe = false;
+                                _hasSavedCredentials = false;
+                              });
+                            },
+                            child: const Text('Clear',
+                                style: TextStyle(fontSize: 12)),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 14),
+                    SizedBox(
+                      width: double.infinity,
+                      height: 48,
+                      child: FilledButton.icon(
+                        onPressed: _loading ? null : _login,
+                        icon: _loading
+                            ? const SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: Colors.white,
+                                ),
+                              )
+                            : const Icon(Icons.login),
+                        label: Text(_loading ? 'Signing In...' : 'Login'),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    const Text(
+                      'Build v1.0.$currentAppBuild | Auto-logout after 10 min idle',
+                      style: TextStyle(fontSize: 11, color: Colors.black45),
+                      textAlign: TextAlign.center,
+                    ),
+                  ],
                 ),
               ),
-              const SizedBox(height: 16),
-              TextField(
-                controller: _passCtrl,
-                obscureText: _obscure,
-                decoration: InputDecoration(
-                  labelText: 'Password',
-                  prefixIcon: const Icon(Icons.lock_outline),
-                  suffixIcon: IconButton(
-                    icon: Icon(
-                        _obscure ? Icons.visibility : Icons.visibility_off),
-                    onPressed: () => setState(() => _obscure = !_obscure),
-                  ),
-                  border: const OutlineInputBorder(),
-                ),
-              ),
-              const SizedBox(height: 24),
-              SizedBox(
-                width: double.infinity,
-                height: 48,
-                child: ElevatedButton(
-                  onPressed: _loading ? null : _login,
-                  child: _loading
-                      ? const CircularProgressIndicator()
-                      : const Text('Login'),
-                ),
-              ),
-              const SizedBox(height: 12),
-              const Text(
-                'Build v1.0.$currentAppBuild',
-                style: TextStyle(fontSize: 11, color: Colors.black38),
-              ),
-            ],
+            ),
           ),
         ),
       ),
@@ -1087,7 +1288,7 @@ class PersonalExpenseSection extends StatefulWidget {
   const PersonalExpenseSection({
     super.key,
     required this.userData,
-    this.dashboardHeading = 'Mera Colorful Expense Dashboard',
+    this.dashboardHeading = 'My Expense Dashboard',
   });
 
   @override
@@ -1116,7 +1317,7 @@ class _PersonalExpenseSectionState extends State<PersonalExpenseSection> {
         _receiptImage == null) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-            content: Text('Title, Amount aur Receipt Photo zaroori hai')),
+            content: Text('Title, Amount, and Receipt Photo are required.')),
       );
       return;
     }
@@ -1322,7 +1523,7 @@ class _PersonalExpenseSectionState extends State<PersonalExpenseSection> {
                 children: [
                   Expanded(
                     child: GradientStatCard(
-                      title: 'Total Kharcha',
+                      title: 'Total Claimed',
                       value: 'Rs.${totalClaimed.toStringAsFixed(0)}',
                       icon: Icons.account_balance_wallet,
                       colors: const [Color(0xFF1565C0), Color(0xFF42A5F5)],
@@ -1365,22 +1566,33 @@ class _PersonalExpenseSectionState extends State<PersonalExpenseSection> {
               ),
               const Divider(height: 28),
               const Text(
-                'Naya Expense Upload Karein',
+                'Submit New Expense',
                 style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
               ),
               const SizedBox(height: 10),
-              DropdownButtonFormField<String>(
-                value: _selectedCategory,
-                decoration: const InputDecoration(
-                  labelText: 'Expense Category',
-                  border: OutlineInputBorder(),
-                ),
-                items: expenseCategories
-                    .map((c) =>
-                        DropdownMenuItem<String>(value: c, child: Text(c)))
-                    .toList(),
-                onChanged: (v) => setState(
-                    () => _selectedCategory = v ?? expenseCategories.first),
+              StreamBuilder<QuerySnapshot>(
+                stream: FirebaseFirestore.instance
+                    .collection('categories')
+                    .orderBy('name')
+                    .snapshots(),
+                builder: (context, catSnap) {
+                  final cats = mergeCategories(catSnap.data);
+                  final currentVal =
+                      cats.contains(_selectedCategory) ? _selectedCategory : cats.first;
+                  return DropdownButtonFormField<String>(
+                    value: currentVal,
+                    decoration: const InputDecoration(
+                      labelText: 'Expense Category',
+                      border: OutlineInputBorder(),
+                    ),
+                    items: cats
+                        .map((c) =>
+                            DropdownMenuItem<String>(value: c, child: Text(c)))
+                        .toList(),
+                    onChanged: (v) =>
+                        setState(() => _selectedCategory = v ?? cats.first),
+                  );
+                },
               ),
               const SizedBox(height: 10),
               TextField(
@@ -1463,7 +1675,7 @@ class _PersonalExpenseSectionState extends State<PersonalExpenseSection> {
                 children: [
                   Expanded(
                     child: Text(
-                      'Meri Expenses History (${docs.length})',
+                      'My Expense History (${docs.length})',
                       style: const TextStyle(
                           fontSize: 16, fontWeight: FontWeight.bold),
                     ),
@@ -1488,7 +1700,7 @@ class _PersonalExpenseSectionState extends State<PersonalExpenseSection> {
               if (!snap.hasData)
                 const Center(child: CircularProgressIndicator())
               else if (docs.isEmpty)
-                const Text('Abhi tak koi expense request nahi bheji gayi hai.')
+                const Text('No expense requests submitted yet.')
               else
                 ListView.builder(
                   shrinkWrap: true,
@@ -1619,6 +1831,49 @@ class EmployeeHomeScreen extends StatelessWidget {
   }
 }
 
+IconData getCategoryIcon(String category) {
+  final c = category.toLowerCase();
+  if (c.contains('lab') || c.contains('chemical')) return Icons.science_rounded;
+  if (c.contains('herb') || c.contains('pharmacy')) {
+    return Icons.local_pharmacy_rounded;
+  }
+  if (c.contains('hospital') || c.contains('opd')) {
+    return Icons.local_hospital_rounded;
+  }
+  if (c.contains('stationery') || c.contains('print')) {
+    return Icons.print_rounded;
+  }
+  if (c.contains('equipment') || c.contains('maint')) {
+    return Icons.build_rounded;
+  }
+  if (c.contains('seminar') || c.contains('event')) return Icons.event_rounded;
+  if (c.contains('travel') || c.contains('ta/da')) {
+    return Icons.directions_car_rounded;
+  }
+  if (c.contains('office') || c.contains('utility')) {
+    return Icons.electric_bolt_rounded;
+  }
+  return Icons.category_rounded;
+}
+
+List<String> mergeCategories(QuerySnapshot? customCatSnap) {
+  final seen = <String>{};
+  final result = <String>[];
+  for (final c in expenseCategories) {
+    if (seen.add(c.toLowerCase())) result.add(c);
+  }
+  if (customCatSnap != null) {
+    for (final doc in customCatSnap.docs) {
+      final data = doc.data() as ExpenseRecord;
+      final name = (data['name'] ?? '').toString().trim();
+      if (name.isNotEmpty && seen.add(name.toLowerCase())) {
+        result.add(name);
+      }
+    }
+  }
+  return result;
+}
+
 // ==================== ADMIN SCREEN (5 TABS) ====================
 class AdminHomeScreen extends StatefulWidget {
   final ExpenseRecord adminData;
@@ -1631,22 +1886,80 @@ class AdminHomeScreen extends StatefulWidget {
 class _AdminHomeScreenState extends State<AdminHomeScreen> {
   int _tabIndex = 0;
 
+  void _navigateToTab(int index) {
+    if (index >= 0 && index < 5) {
+      setState(() => _tabIndex = index);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
+    final adminName = (widget.adminData['name'] ?? 'Admin').toString();
+    final photoUrl = (widget.adminData['photoUrl'] ?? '').toString();
     final pages = [
-      const AdminApprovalsAndDashboardTab(),
+      AdminApprovalsAndDashboardTab(onNavigateToTab: _navigateToTab),
       const AdminDepartmentWiseViewTab(isAdmin: true),
       const AdminDepartmentsTab(),
       const AdminUsersTab(),
       const AdminReportsTab(isAdmin: true),
     ];
 
+    const tabTitles = [
+      'Admin Dashboard',
+      'Department Requests',
+      'Manage Departments',
+      'Manage Users',
+      'Reports & Print',
+    ];
+
     return Scaffold(
       appBar: AppBar(
-        title: const Text('RPAM Expenses Manager (Admin)'),
+        backgroundColor: Colors.white,
+        surfaceTintColor: Colors.white,
+        elevation: 0.5,
+        titleSpacing: 12,
+        title: Row(
+          children: [
+            buildUserAvatar(
+              photoUrl: photoUrl,
+              fallbackName: adminName,
+              bgColor: const Color(0xFF1B5E20),
+              radius: 17,
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    tabTitles[_tabIndex],
+                    style: const TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.bold,
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  Text(
+                    'RPAM Expenses Manager • $adminName',
+                    style: const TextStyle(fontSize: 11, color: Colors.black54),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
         actions: [
+          if (_tabIndex != 0)
+            IconButton(
+              icon: const Icon(Icons.dashboard_outlined),
+              tooltip: 'Back to Dashboard',
+              onPressed: () => _navigateToTab(0),
+            ),
           IconButton(
             icon: const Icon(Icons.logout),
+            tooltip: 'Logout',
             onPressed: () => FirebaseAuth.instance.signOut(),
           ),
         ],
@@ -1654,24 +1967,42 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
       body: pages[_tabIndex],
       bottomNavigationBar: NavigationBar(
         selectedIndex: _tabIndex,
-        onDestinationSelected: (i) => setState(() => _tabIndex = i),
+        backgroundColor: Colors.white,
+        onDestinationSelected: _navigateToTab,
         destinations: const [
           NavigationDestination(
-              icon: Icon(Icons.dashboard), label: 'Dashboard'),
+              icon: Icon(Icons.dashboard_outlined),
+              selectedIcon: Icon(Icons.dashboard),
+              label: 'Dashboard'),
           NavigationDestination(
-              icon: Icon(Icons.folder_shared), label: 'Dept View'),
-          NavigationDestination(icon: Icon(Icons.apartment), label: 'Depts'),
-          NavigationDestination(icon: Icon(Icons.people), label: 'Users'),
-          NavigationDestination(icon: Icon(Icons.analytics), label: 'Reports'),
+              icon: Icon(Icons.folder_shared_outlined),
+              selectedIcon: Icon(Icons.folder_shared),
+              label: 'Dept View'),
+          NavigationDestination(
+              icon: Icon(Icons.apartment_outlined),
+              selectedIcon: Icon(Icons.apartment),
+              label: 'Depts'),
+          NavigationDestination(
+              icon: Icon(Icons.people_outline),
+              selectedIcon: Icon(Icons.people),
+              label: 'Users'),
+          NavigationDestination(
+              icon: Icon(Icons.analytics_outlined),
+              selectedIcon: Icon(Icons.analytics),
+              label: 'Reports'),
         ],
       ),
     );
   }
 }
 
-// ---------- TAB 1: ADMIN GRAPHICAL DASHBOARD & APPROVALS (WITH RE-APPROVE) ----------
+// ---------- TAB 1: NEAT & CLEAN ADMIN DASHBOARD WITH SEPARATE TABS & ONE-TOUCH ACCESS ----------
 class AdminApprovalsAndDashboardTab extends StatefulWidget {
-  const AdminApprovalsAndDashboardTab({super.key});
+  final ValueChanged<int> onNavigateToTab;
+  const AdminApprovalsAndDashboardTab({
+    super.key,
+    required this.onNavigateToTab,
+  });
 
   @override
   State<AdminApprovalsAndDashboardTab> createState() =>
@@ -1679,9 +2010,24 @@ class AdminApprovalsAndDashboardTab extends StatefulWidget {
 }
 
 class _AdminApprovalsAndDashboardTabState
-    extends State<AdminApprovalsAndDashboardTab> {
+    extends State<AdminApprovalsAndDashboardTab>
+    with SingleTickerProviderStateMixin {
+  late final TabController _dashTabCtrl;
   String _statusFilter = 'All';
   String _searchQuery = '';
+  String _empSearchQuery = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _dashTabCtrl = TabController(length: 6, vsync: this);
+  }
+
+  @override
+  void dispose() {
+    _dashTabCtrl.dispose();
+    super.dispose();
+  }
 
   void _showAdminCorrectionDialog(BuildContext context, DocumentSnapshot doc) {
     final d = doc.data() as ExpenseRecord;
@@ -1693,7 +2039,7 @@ class _AdminApprovalsAndDashboardTabState
 
     showDialog(
       context: context,
-      builder: (_) => AlertDialog(
+      builder: (ctx) => AlertDialog(
         title: const Text('Correct & Re-Approve Request'),
         content: SingleChildScrollView(
           child: Column(
@@ -1706,63 +2052,77 @@ class _AdminApprovalsAndDashboardTabState
               const SizedBox(height: 10),
               TextField(
                 controller: titleCtrl,
-                decoration: const InputDecoration(labelText: 'Title'),
+                decoration: const InputDecoration(
+                    labelText: 'Title', border: OutlineInputBorder()),
               ),
               const SizedBox(height: 8),
               TextField(
                 controller: amtCtrl,
                 keyboardType: TextInputType.number,
-                decoration:
-                    const InputDecoration(labelText: 'Corrected Amount (Rs)'),
+                decoration: const InputDecoration(
+                    labelText: 'Corrected Amount (Rs)',
+                    border: OutlineInputBorder()),
               ),
               const SizedBox(height: 8),
               TextField(
                 controller: noteCtrl,
-                decoration: const InputDecoration(labelText: 'Admin Note'),
+                decoration: const InputDecoration(
+                    labelText: 'Admin Note', border: OutlineInputBorder()),
               ),
             ],
           ),
         ),
         actions: [
           TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('Cancel')),
+              onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
           ElevatedButton(
             onPressed: () async {
+              final parsedAmt = double.tryParse(amtCtrl.text.trim());
+              if (parsedAmt == null || parsedAmt <= 0) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(
+                    content: Text('Please enter a valid positive amount.'),
+                    backgroundColor: Colors.red,
+                  ),
+                );
+                return;
+              }
               await doc.reference.update({
                 'title': titleCtrl.text.trim(),
-                'amount': double.tryParse(amtCtrl.text.trim()) ??
-                    ((d['amount'] ?? 0) as num).toDouble(),
+                'amount': parsedAmt,
                 'description': noteCtrl.text.trim(),
                 'status': 'approved_admin',
                 'rejectionReason': '',
               });
-              if (context.mounted) Navigator.pop(context);
+              if (ctx.mounted) Navigator.pop(ctx);
             },
             child: const Text('Re-Approve & Send to Accounts'),
           ),
         ],
       ),
-    );
+    ).then((_) {
+      titleCtrl.dispose();
+      amtCtrl.dispose();
+      noteCtrl.dispose();
+    });
   }
 
   void _showAdminRejectDialog(BuildContext context, DocumentSnapshot doc) {
     final reasonCtrl = TextEditingController();
     showDialog(
       context: context,
-      builder: (_) => AlertDialog(
+      builder: (ctx) => AlertDialog(
         title: const Text('Reject Request'),
         content: TextField(
           controller: reasonCtrl,
           decoration: const InputDecoration(
-            labelText: 'Reason of Rejection (Optional)',
+            labelText: 'Reason for Rejection (Optional)',
             border: OutlineInputBorder(),
           ),
         ),
         actions: [
           TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('Cancel')),
+              onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
           ElevatedButton(
             style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
             onPressed: () async {
@@ -1770,12 +2130,188 @@ class _AdminApprovalsAndDashboardTabState
                 'status': 'rejected',
                 'rejectionReason': reasonCtrl.text.trim(),
               });
-              if (context.mounted) Navigator.pop(context);
+              if (ctx.mounted) Navigator.pop(ctx);
             },
             child: const Text('Confirm Reject',
                 style: TextStyle(color: Colors.white)),
           ),
         ],
+      ),
+    ).then((_) => reasonCtrl.dispose());
+  }
+
+  void _showAddCategoryDialog(BuildContext context) {
+    final catCtrl = TextEditingController();
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Add New Category'),
+        content: TextField(
+          controller: catCtrl,
+          autofocus: true,
+          decoration: const InputDecoration(
+            labelText: 'Category Name',
+            hintText: 'e.g., Hostel & Mess, Library Books',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+          FilledButton(
+            onPressed: () async {
+              final name = catCtrl.text.trim();
+              if (name.isEmpty) return;
+              await FirebaseFirestore.instance.collection('categories').add({
+                'name': name,
+                'createdAt': FieldValue.serverTimestamp(),
+              });
+              if (ctx.mounted) Navigator.pop(ctx);
+              if (context.mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text('Category "$name" added successfully.'),
+                    backgroundColor: Colors.green,
+                  ),
+                );
+              }
+            },
+            child: const Text('Add Category'),
+          ),
+        ],
+      ),
+    ).then((_) => catCtrl.dispose());
+  }
+
+  Widget _buildQuickMenuTile({
+    required String label,
+    required IconData icon,
+    required Color color,
+    required VoidCallback onTap,
+    String? badge,
+  }) {
+    return Material(
+      color: Colors.white,
+      borderRadius: BorderRadius.circular(14),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(14),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: Colors.grey.shade200),
+          ),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: color.withValues(alpha: 0.12),
+                      shape: BoxShape.circle,
+                    ),
+                    child: Icon(icon, color: color, size: 22),
+                  ),
+                  if (badge != null && badge.isNotEmpty)
+                    Positioned(
+                      right: -6,
+                      top: -4,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 5, vertical: 1),
+                        decoration: BoxDecoration(
+                          color: color,
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Text(
+                          badge,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 10,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Text(
+                label,
+                textAlign: TextAlign.center,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMiniCountCard({
+    required String label,
+    required String count,
+    required IconData icon,
+    required Color color,
+    required VoidCallback onTap,
+  }) {
+    return Expanded(
+      child: Material(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(14),
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(14),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: color.withValues(alpha: 0.25)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Icon(icon, color: color, size: 20),
+                    Icon(Icons.arrow_forward_ios,
+                        size: 11, color: Colors.grey.shade400),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  count,
+                  style: TextStyle(
+                    fontSize: 20,
+                    fontWeight: FontWeight.bold,
+                    color: color,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 11,
+                    color: Colors.black54,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -1787,350 +2323,1124 @@ class _AdminApprovalsAndDashboardTabState
           .collection('expenses')
           .orderBy('createdAt', descending: true)
           .snapshots(),
-      builder: (context, snap) {
-        if (!snap.hasData) {
-          return const Center(child: CircularProgressIndicator());
-        }
-        final docs = snap.data!.docs;
+      builder: (context, expSnap) {
+        return StreamBuilder<QuerySnapshot>(
+          stream: FirebaseFirestore.instance.collection('users').snapshots(),
+          builder: (context, userSnap) {
+            return StreamBuilder<QuerySnapshot>(
+              stream: FirebaseFirestore.instance
+                  .collection('departments')
+                  .orderBy('name')
+                  .snapshots(),
+              builder: (context, deptSnap) {
+                return StreamBuilder<QuerySnapshot>(
+                  stream: FirebaseFirestore.instance
+                      .collection('categories')
+                      .orderBy('name')
+                      .snapshots(),
+                  builder: (context, catSnap) {
+                    if (!expSnap.hasData) {
+                      return const Center(child: CircularProgressIndicator());
+                    }
 
-        double todayTotal = 0;
-        double monthTotal = 0;
-        double totalPaid = 0;
-        double pendingTotal = 0;
-        int rejectedByAccCount = 0;
-        final Map<String, double> deptTotals = {};
-        final Map<String, double> catTotals = {};
-        final now = DateTime.now();
+                    final expenseDocs = expSnap.data!.docs;
+                    final userDocs =
+                        userSnap.data?.docs ?? <QueryDocumentSnapshot>[];
+                    final deptDocs =
+                        deptSnap.data?.docs ?? <QueryDocumentSnapshot>[];
+                    final customCatDocs =
+                        catSnap.data?.docs ?? <QueryDocumentSnapshot>[];
+                    final allCategories = mergeCategories(catSnap.data);
 
-        for (var doc in docs) {
-          final data = doc.data() as ExpenseRecord;
-          final amt = ((data['amount'] ?? 0) as num).toDouble();
-          final paid = ((data['paidAmount'] ?? 0) as num).toDouble();
-          final dept = (data['department'] ?? 'Other').toString();
-          final cat = (data['category'] ?? 'General').toString();
+                    double todayTotal = 0;
+                    double monthTotal = 0;
+                    double totalPaid = 0;
+                    double pendingTotal = 0;
+                    int pendingCount = 0;
+                    int rejectedByAccCount = 0;
+                    final Map<String, double> deptTotals = {};
+                    final Map<String, double> deptPaidTotals = {};
+                    final Map<String, int> deptCounts = {};
+                    final Map<String, double> catTotals = {};
+                    final Map<String, double> catPaidTotals = {};
+                    final Map<String, int> catCounts = {};
+                    final now = DateTime.now();
 
-          deptTotals[dept] = (deptTotals[dept] ?? 0) + amt;
-          catTotals[cat] = (catTotals[cat] ?? 0) + amt;
-          totalPaid += paid;
-          if (data['status'] == 'pending_admin') {
-            pendingTotal += amt;
-          }
-          if (data['status'] == 'rejected_accountant') {
-            rejectedByAccCount++;
-          }
+                    for (final doc in expenseDocs) {
+                      final data = doc.data() as ExpenseRecord;
+                      final status = (data['status'] ?? '').toString();
+                      final amt = ((data['amount'] ?? 0) as num).toDouble();
+                      final paid =
+                          ((data['paidAmount'] ?? 0) as num).toDouble();
+                      final dept = (data['department'] ?? 'Other').toString();
+                      final cat = (data['category'] ?? 'General').toString();
+                      final isRejected = status == 'rejected' ||
+                          status == 'rejected_accountant';
 
-          final ts = data['createdAt'] as Timestamp?;
-          if (ts != null) {
-            final dt = ts.toDate();
-            if (dt.year == now.year && dt.month == now.month) {
-              monthTotal += amt;
-              if (dt.day == now.day) {
-                todayTotal += amt;
-              }
-            }
-          }
-        }
+                      if (status == 'rejected_accountant') {
+                        rejectedByAccCount++;
+                      }
+                      if (status == 'pending_admin') {
+                        pendingTotal += amt;
+                        pendingCount++;
+                      }
+                      totalPaid += paid;
 
-        final visibleDocs = docs.where((doc) {
-          final d = doc.data() as ExpenseRecord;
-          if (_statusFilter != 'All' && d['status'] != _statusFilter) {
-            return false;
-          }
-          if (_searchQuery.isNotEmpty) {
-            final q = _searchQuery.toLowerCase();
-            final hay =
-                '${d['title']} ${d['userName']} ${d['department']} ${d['category']}'
-                    .toLowerCase();
-            if (!hay.contains(q)) return false;
-          }
-          return true;
-        }).toList();
+                      if (!isRejected) {
+                        deptTotals[dept] = (deptTotals[dept] ?? 0) + amt;
+                        deptPaidTotals[dept] =
+                            (deptPaidTotals[dept] ?? 0) + paid;
+                        deptCounts[dept] = (deptCounts[dept] ?? 0) + 1;
 
-        return SingleChildScrollView(
-          padding: const EdgeInsets.all(12),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  Expanded(
-                    child: GradientStatCard(
-                      title: 'Aaj Ka Kharcha',
-                      value: 'Rs.${todayTotal.toStringAsFixed(0)}',
-                      icon: Icons.today,
-                      colors: const [Color(0xFF1B5E20), Color(0xFF43A047)],
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: GradientStatCard(
-                      title: 'Is Mahine Ka',
-                      value: 'Rs.${monthTotal.toStringAsFixed(0)}',
-                      icon: Icons.calendar_month,
-                      colors: const [Color(0xFF0D47A1), Color(0xFF1E88E5)],
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              Row(
-                children: [
-                  Expanded(
-                    child: GradientStatCard(
-                      title: 'Pending Approval',
-                      value: 'Rs.${pendingTotal.toStringAsFixed(0)}',
-                      icon: Icons.pending_actions,
-                      colors: const [Color(0xFFE65100), Color(0xFFFB8C00)],
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: GradientStatCard(
-                      title: 'Total Paid',
-                      value: 'Rs.${totalPaid.toStringAsFixed(0)}',
-                      icon: Icons.payments,
-                      colors: const [Color(0xFF4A148C), Color(0xFF8E24AA)],
-                    ),
-                  ),
-                ],
-              ),
-              if (rejectedByAccCount > 0) ...[
-                const SizedBox(height: 8),
-                Card(
-                  color: Colors.red.shade50,
-                  child: ListTile(
-                    leading: const Icon(Icons.warning_amber_rounded,
-                        color: Colors.red),
-                    title: Text(
-                      '$rejectedByAccCount Request(s) Rejected by Accountant',
-                      style: const TextStyle(
-                          color: Colors.red, fontWeight: FontWeight.bold),
-                    ),
-                    subtitle: const Text(
-                        'Neeche "Correct & Re-Approve" par click karke wapas bhejein.'),
-                    onTap: () =>
-                        setState(() => _statusFilter = 'rejected_accountant'),
-                  ),
-                ),
-              ],
-              const SizedBox(height: 10),
-              GraphicalBreakdownCard(
-                heading: 'Department-Wise Expense Graph',
-                values: deptTotals,
-                palette: const [
-                  Color(0xFF1E88E5),
-                  Color(0xFF43A047),
-                  Color(0xFFFB8C00),
-                  Color(0xFF8E24AA),
-                  Color(0xFFE53935),
-                  Color(0xFF00897B),
-                ],
-              ),
-              const SizedBox(height: 8),
-              GraphicalBreakdownCard(
-                heading: 'Category-Wise Spend Analytics',
-                values: catTotals,
-                palette: const [
-                  Color(0xFF00897B),
-                  Color(0xFF3949AB),
-                  Color(0xFFD81B60),
-                  Color(0xFFF4511E),
-                  Color(0xFF43A047),
-                ],
-              ),
-              const SizedBox(height: 14),
-              Row(
-                children: [
-                  Expanded(
-                    flex: 3,
-                    child: TextField(
-                      decoration: const InputDecoration(
-                        hintText: 'Search employee, dept, title...',
-                        prefixIcon: Icon(Icons.search),
-                        isDense: true,
-                        border: OutlineInputBorder(),
-                      ),
-                      onChanged: (v) => setState(() => _searchQuery = v),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    flex: 2,
-                    child: DropdownButtonFormField<String>(
-                      value: _statusFilter,
-                      isDense: true,
-                      decoration: const InputDecoration(
-                        border: OutlineInputBorder(),
-                      ),
-                      items: const [
-                        DropdownMenuItem(value: 'All', child: Text('All')),
-                        DropdownMenuItem(
-                            value: 'pending_admin', child: Text('Pending')),
-                        DropdownMenuItem(
-                            value: 'rejected_accountant',
-                            child: Text('Acc Rejected')),
-                        DropdownMenuItem(
-                            value: 'approved_admin', child: Text('Approved')),
-                        DropdownMenuItem(value: 'paid', child: Text('Paid')),
-                      ],
-                      onChanged: (v) =>
-                          setState(() => _statusFilter = v ?? 'All'),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              ListView.builder(
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                itemCount: visibleDocs.length,
-                itemBuilder: (context, i) {
-                  final doc = visibleDocs[i];
-                  final d = doc.data() as ExpenseRecord;
-                  final ts = d['createdAt'] as Timestamp?;
-                  final dept = (d['department'] ?? '').toString();
-                  final reason = (d['rejectionReason'] ?? '').toString();
-                  final receiptUrl = (d['receiptUrl'] ?? '').toString().trim();
-                  final receiptTitle = '${d['department']}_${d['title']}';
+                        catTotals[cat] = (catTotals[cat] ?? 0) + amt;
+                        catPaidTotals[cat] = (catPaidTotals[cat] ?? 0) + paid;
+                        catCounts[cat] = (catCounts[cat] ?? 0) + 1;
 
-                  return Card(
-                    margin: const EdgeInsets.symmetric(vertical: 6),
-                    child: Padding(
-                      padding: const EdgeInsets.all(12),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            children: [
-                              CircleAvatar(
-                                radius: 16,
-                                backgroundColor: getDepartmentColor(dept),
-                                child: Icon(getDepartmentIcon(dept),
-                                    color: Colors.white, size: 18),
-                              ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Text(
-                                  '${d['title']} - Rs.${d['amount']}',
-                                  style: const TextStyle(
-                                      fontWeight: FontWeight.bold,
-                                      fontSize: 16),
-                                ),
-                              ),
-                              buildStatusBadge(d['status'].toString()),
-                            ],
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                              'By: ${d['userName']} ($dept) | ${d['category'] ?? ''}'),
-                          Text(
-                            'Time: ${formatDateTime(ts)} | Paid: Rs.${d['paidAmount']} (${d['paymentMode']})',
-                            style: const TextStyle(
-                                fontSize: 12, color: Colors.black54),
-                          ),
-                          if (reason.isNotEmpty) ...[
-                            const SizedBox(height: 6),
-                            Container(
-                              width: double.infinity,
-                              padding: const EdgeInsets.all(8),
-                              decoration: BoxDecoration(
-                                color: Colors.red.shade50,
-                                borderRadius: BorderRadius.circular(8),
-                              ),
-                              child: Text(
-                                'Accountant Rejection Note: $reason',
-                                style: const TextStyle(
-                                    color: Colors.red,
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.bold),
-                              ),
+                        final ts = data['createdAt'] as Timestamp?;
+                        if (ts != null) {
+                          final dt = ts.toDate();
+                          if (dt.year == now.year && dt.month == now.month) {
+                            monthTotal += amt;
+                            if (dt.day == now.day) {
+                              todayTotal += amt;
+                            }
+                          }
+                        }
+                      }
+                    }
+
+                    final sortedDeptTotals = Map<String, double>.fromEntries(
+                      deptTotals.entries.toList()
+                        ..sort((a, b) => b.value.compareTo(a.value)),
+                    );
+                    final sortedCatTotals = Map<String, double>.fromEntries(
+                      catTotals.entries.toList()
+                        ..sort((a, b) => b.value.compareTo(a.value)),
+                    );
+
+                    final visibleDocs = expenseDocs.where((doc) {
+                      final d = doc.data() as ExpenseRecord;
+                      if (_statusFilter != 'All' &&
+                          d['status'] != _statusFilter) {
+                        return false;
+                      }
+                      if (_searchQuery.isNotEmpty) {
+                        final q = _searchQuery.toLowerCase();
+                        final hay =
+                            '${d['title']} ${d['userName']} ${d['department']} ${d['category']}'
+                                .toLowerCase();
+                        if (!hay.contains(q)) return false;
+                      }
+                      return true;
+                    }).toList();
+
+                    return Column(
+                      children: [
+                        Material(
+                          color: Colors.white,
+                          elevation: 0.5,
+                          child: TabBar(
+                            controller: _dashTabCtrl,
+                            isScrollable: true,
+                            tabAlignment: TabAlignment.start,
+                            labelColor: const Color(0xFF1B5E20),
+                            unselectedLabelColor: Colors.black54,
+                            indicatorColor: const Color(0xFF1B5E20),
+                            labelStyle: const TextStyle(
+                              fontWeight: FontWeight.bold,
+                              fontSize: 13,
                             ),
-                          ],
-                          const SizedBox(height: 8),
-                          Wrap(
-                            spacing: 8,
-                            runSpacing: 4,
-                            crossAxisAlignment: WrapCrossAlignment.center,
-                            children: [
-                              if (receiptUrl.isNotEmpty) ...[
-                                TextButton.icon(
-                                  icon: const Icon(Icons.receipt),
-                                  label: const Text('View / Download Receipt'),
-                                  onPressed: () => showReceiptDialog(
-                                    context,
-                                    receiptUrl,
-                                    receiptTitle,
-                                    expenseRef: doc.reference,
-                                    canDelete: true,
-                                  ),
-                                ),
-                                TextButton.icon(
-                                  style: TextButton.styleFrom(
-                                      foregroundColor: Colors.red),
-                                  icon: const Icon(Icons.delete_outline,
+                            tabs: [
+                              const Tab(
+                                  icon: Icon(Icons.grid_view_rounded, size: 18),
+                                  text: 'Overview'),
+                              const Tab(
+                                  icon: Icon(Icons.account_tree_outlined,
                                       size: 18),
-                                  label: const Text('Delete Receipt'),
-                                  onPressed: () => confirmAndDeleteReceipt(
-                                    context,
-                                    doc.reference,
-                                    (d['title'] ?? '').toString(),
-                                  ),
-                                ),
-                              ] else
-                                const Padding(
-                                  padding: EdgeInsets.symmetric(
-                                      horizontal: 8, vertical: 6),
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Icon(Icons.no_photography_outlined,
-                                          size: 16, color: Colors.grey),
-                                      SizedBox(width: 4),
-                                      Text(
-                                        'Receipt Deleted',
-                                        style: TextStyle(
-                                            fontSize: 12, color: Colors.grey),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              if (d['status'] == 'pending_admin') ...[
-                                ElevatedButton(
-                                  onPressed: () => doc.reference
-                                      .update({'status': 'approved_admin'}),
-                                  child: const Text('Approve'),
-                                ),
-                                OutlinedButton(
-                                  onPressed: () =>
-                                      _showAdminRejectDialog(context, doc),
-                                  child: const Text('Reject'),
-                                ),
-                              ],
-                              if (d['status'] == 'rejected_accountant')
-                                ElevatedButton.icon(
-                                  style: ElevatedButton.styleFrom(
-                                      backgroundColor: Colors.orange.shade800),
-                                  onPressed: () =>
-                                      _showAdminCorrectionDialog(context, doc),
-                                  icon: const Icon(Icons.edit,
-                                      color: Colors.white, size: 16),
-                                  label: const Text(
-                                    'Correct & Re-Approve',
-                                    style: TextStyle(color: Colors.white),
-                                  ),
-                                ),
+                                  text: 'Dept-Wise Exp'),
+                              const Tab(
+                                  icon: Icon(Icons.pie_chart_outline, size: 18),
+                                  text: 'Category-Wise Exp'),
+                              Tab(
+                                  icon: const Icon(Icons.badge_outlined,
+                                      size: 18),
+                                  text: 'Reg. Employees (${userDocs.length})'),
+                              Tab(
+                                  icon: const Icon(Icons.apartment_outlined,
+                                      size: 18),
+                                  text: 'Departments (${deptDocs.length})'),
+                              Tab(
+                                  icon:
+                                      const Icon(Icons.label_outline, size: 18),
+                                  text: 'Categories (${allCategories.length})'),
                             ],
                           ),
-                        ],
-                      ),
-                    ),
-                  );
-                },
+                        ),
+                        Expanded(
+                          child: TabBarView(
+                            controller: _dashTabCtrl,
+                            children: [
+                              // ===== TAB 0: OVERVIEW & ONE-TOUCH ACCESS =====
+                              _buildOverviewTab(
+                                context: context,
+                                todayTotal: todayTotal,
+                                monthTotal: monthTotal,
+                                pendingTotal: pendingTotal,
+                                pendingCount: pendingCount,
+                                totalPaid: totalPaid,
+                                rejectedByAccCount: rejectedByAccCount,
+                                totalEmployees: userDocs.length,
+                                totalDepartments: deptDocs.length,
+                                totalCategories: allCategories.length,
+                                visibleDocs: visibleDocs,
+                              ),
+                              // ===== TAB 1: DEPARTMENT-WISE EXPENSES =====
+                              _buildDeptWiseExpTab(
+                                sortedDeptTotals: sortedDeptTotals,
+                                deptPaidTotals: deptPaidTotals,
+                                deptCounts: deptCounts,
+                              ),
+                              // ===== TAB 2: CATEGORY-WISE EXPENSES =====
+                              _buildCategoryWiseExpTab(
+                                sortedCatTotals: sortedCatTotals,
+                                catPaidTotals: catPaidTotals,
+                                catCounts: catCounts,
+                              ),
+                              // ===== TAB 3: TOTAL REGISTERED EMPLOYEES =====
+                              _buildRegEmployeesTab(userDocs),
+                              // ===== TAB 4: TOTAL DEPARTMENTS =====
+                              _buildDepartmentsSummaryTab(
+                                deptDocs: deptDocs,
+                                userDocs: userDocs,
+                                deptTotals: deptTotals,
+                                deptPaidTotals: deptPaidTotals,
+                                deptCounts: deptCounts,
+                              ),
+                              // ===== TAB 5: TOTAL CATEGORIES =====
+                              _buildCategoriesSummaryTab(
+                                context: context,
+                                allCategories: allCategories,
+                                customCatDocs: customCatDocs,
+                                catTotals: catTotals,
+                                catCounts: catCounts,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    );
+                  },
+                );
+              },
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Widget _buildOverviewTab({
+    required BuildContext context,
+    required double todayTotal,
+    required double monthTotal,
+    required double pendingTotal,
+    required int pendingCount,
+    required double totalPaid,
+    required int rejectedByAccCount,
+    required int totalEmployees,
+    required int totalDepartments,
+    required int totalCategories,
+    required List<QueryDocumentSnapshot> visibleDocs,
+  }) {
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: GradientStatCard(
+                  title: "Today's Expenses",
+                  value: 'Rs.${todayTotal.toStringAsFixed(0)}',
+                  icon: Icons.today,
+                  colors: const [Color(0xFF1B5E20), Color(0xFF43A047)],
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: GradientStatCard(
+                  title: 'This Month',
+                  value: 'Rs.${monthTotal.toStringAsFixed(0)}',
+                  icon: Icons.calendar_month,
+                  colors: const [Color(0xFF0D47A1), Color(0xFF1E88E5)],
+                ),
               ),
             ],
           ),
-        );
-      },
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                child: GradientStatCard(
+                  title: 'Pending ($pendingCount)',
+                  value: 'Rs.${pendingTotal.toStringAsFixed(0)}',
+                  icon: Icons.pending_actions,
+                  colors: const [Color(0xFFE65100), Color(0xFFFB8C00)],
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: GradientStatCard(
+                  title: 'Total Paid',
+                  value: 'Rs.${totalPaid.toStringAsFixed(0)}',
+                  icon: Icons.payments,
+                  colors: const [Color(0xFF4A148C), Color(0xFF8E24AA)],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              _buildMiniCountCard(
+                label: 'Reg. Employees',
+                count: '$totalEmployees',
+                icon: Icons.badge_rounded,
+                color: const Color(0xFF1565C0),
+                onTap: () => _dashTabCtrl.animateTo(3),
+              ),
+              const SizedBox(width: 8),
+              _buildMiniCountCard(
+                label: 'Departments',
+                count: '$totalDepartments',
+                icon: Icons.apartment_rounded,
+                color: const Color(0xFF1B5E20),
+                onTap: () => _dashTabCtrl.animateTo(4),
+              ),
+              const SizedBox(width: 8),
+              _buildMiniCountCard(
+                label: 'Categories',
+                count: '$totalCategories',
+                icon: Icons.category_rounded,
+                color: const Color(0xFF6A1B9A),
+                onTap: () => _dashTabCtrl.animateTo(5),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          const Text(
+            'One-Touch Quick Access',
+            style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+          ),
+          const SizedBox(height: 8),
+          GridView.count(
+            crossAxisCount: 3,
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            mainAxisSpacing: 8,
+            crossAxisSpacing: 8,
+            childAspectRatio: 1.12,
+            children: [
+              _buildQuickMenuTile(
+                label: 'Dept-Wise Exp',
+                icon: Icons.bar_chart_rounded,
+                color: const Color(0xFF1E88E5),
+                onTap: () => _dashTabCtrl.animateTo(1),
+              ),
+              _buildQuickMenuTile(
+                label: 'Category Exp',
+                icon: Icons.pie_chart_rounded,
+                color: const Color(0xFF00897B),
+                onTap: () => _dashTabCtrl.animateTo(2),
+              ),
+              _buildQuickMenuTile(
+                label: 'Dept View',
+                icon: Icons.folder_shared_rounded,
+                color: const Color(0xFF3949AB),
+                onTap: () => widget.onNavigateToTab(1),
+              ),
+              _buildQuickMenuTile(
+                label: 'Manage Depts',
+                icon: Icons.apartment_rounded,
+                color: const Color(0xFF2E7D32),
+                badge: '$totalDepartments',
+                onTap: () => widget.onNavigateToTab(2),
+              ),
+              _buildQuickMenuTile(
+                label: 'Manage Users',
+                icon: Icons.people_rounded,
+                color: const Color(0xFFE65100),
+                badge: '$totalEmployees',
+                onTap: () => widget.onNavigateToTab(3),
+              ),
+              _buildQuickMenuTile(
+                label: 'Reports & Print',
+                icon: Icons.print_rounded,
+                color: const Color(0xFF6A1B9A),
+                onTap: () => widget.onNavigateToTab(4),
+              ),
+            ],
+          ),
+          if (rejectedByAccCount > 0) ...[
+            const SizedBox(height: 10),
+            Card(
+              color: Colors.red.shade50,
+              child: ListTile(
+                leading: const Icon(Icons.warning_amber_rounded,
+                    color: Colors.red),
+                title: Text(
+                  '$rejectedByAccCount Request(s) Rejected by Accountant',
+                  style: const TextStyle(
+                      color: Colors.red, fontWeight: FontWeight.bold),
+                ),
+                subtitle: const Text(
+                    'Tap here to view and use "Correct & Re-Approve" to resend.'),
+                onTap: () =>
+                    setState(() => _statusFilter = 'rejected_accountant'),
+              ),
+            ),
+          ],
+          const SizedBox(height: 14),
+          const Text(
+            'Expense Approval Queue',
+            style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                flex: 3,
+                child: TextField(
+                  decoration: const InputDecoration(
+                    hintText: 'Search employee, dept, title...',
+                    prefixIcon: Icon(Icons.search),
+                    isDense: true,
+                    filled: true,
+                    fillColor: Colors.white,
+                    border: OutlineInputBorder(),
+                  ),
+                  onChanged: (v) => setState(() => _searchQuery = v),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                flex: 2,
+                child: DropdownButtonFormField<String>(
+                  value: _statusFilter,
+                  isDense: true,
+                  decoration: const InputDecoration(
+                    filled: true,
+                    fillColor: Colors.white,
+                    border: OutlineInputBorder(),
+                  ),
+                  items: const [
+                    DropdownMenuItem(value: 'All', child: Text('All')),
+                    DropdownMenuItem(
+                        value: 'pending_admin', child: Text('Pending')),
+                    DropdownMenuItem(
+                        value: 'rejected_accountant',
+                        child: Text('Acc Rejected')),
+                    DropdownMenuItem(
+                        value: 'approved_admin', child: Text('Approved')),
+                    DropdownMenuItem(value: 'paid', child: Text('Paid')),
+                    DropdownMenuItem(
+                        value: 'rejected', child: Text('Admin Rejected')),
+                  ],
+                  onChanged: (v) => setState(() => _statusFilter = v ?? 'All'),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          if (visibleDocs.isEmpty)
+            const Card(
+              child: Padding(
+                padding: EdgeInsets.all(20),
+                child: Center(
+                  child: Text('No expense requests match the current filter.'),
+                ),
+              ),
+            )
+          else
+            ListView.builder(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              itemCount: visibleDocs.length,
+              itemBuilder: (context, i) {
+                final doc = visibleDocs[i];
+                final d = doc.data() as ExpenseRecord;
+                final ts = d['createdAt'] as Timestamp?;
+                final dept = (d['department'] ?? '').toString();
+                final status = (d['status'] ?? '').toString();
+                final reason = (d['rejectionReason'] ?? '').toString();
+                final receiptUrl = (d['receiptUrl'] ?? '').toString().trim();
+                final receiptTitle = '${d['department']}_${d['title']}';
+
+                return Card(
+                  margin: const EdgeInsets.symmetric(vertical: 5),
+                  child: Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            CircleAvatar(
+                              radius: 16,
+                              backgroundColor: getDepartmentColor(dept),
+                              child: Icon(getDepartmentIcon(dept),
+                                  color: Colors.white, size: 18),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                '${d['title']} - Rs.${d['amount']}',
+                                style: const TextStyle(
+                                    fontWeight: FontWeight.bold, fontSize: 15),
+                              ),
+                            ),
+                            buildStatusBadge(status),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                            'By: ${d['userName']} ($dept) | ${d['category'] ?? ''}'),
+                        Text(
+                          'Time: ${formatDateTime(ts)} | Paid: Rs.${d['paidAmount']} (${d['paymentMode']})',
+                          style: const TextStyle(
+                              fontSize: 12, color: Colors.black54),
+                        ),
+                        if (reason.isNotEmpty) ...[
+                          const SizedBox(height: 6),
+                          Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.all(8),
+                            decoration: BoxDecoration(
+                              color: Colors.red.shade50,
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: Text(
+                              status == 'rejected_accountant'
+                                  ? 'Accountant Rejection Note: $reason'
+                                  : 'Admin Rejection Note: $reason',
+                              style: const TextStyle(
+                                  color: Colors.red,
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.bold),
+                            ),
+                          ),
+                        ],
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            if (receiptUrl.isNotEmpty) ...[
+                              TextButton.icon(
+                                icon: const Icon(Icons.receipt),
+                                label: const Text('View / Download Receipt'),
+                                onPressed: () => showReceiptDialog(
+                                  context,
+                                  receiptUrl,
+                                  receiptTitle,
+                                  expenseRef: doc.reference,
+                                  canDelete: true,
+                                ),
+                              ),
+                              TextButton.icon(
+                                style: TextButton.styleFrom(
+                                    foregroundColor: Colors.red),
+                                icon:
+                                    const Icon(Icons.delete_outline, size: 18),
+                                label: const Text('Delete Receipt'),
+                                onPressed: () => confirmAndDeleteReceipt(
+                                  context,
+                                  doc.reference,
+                                  (d['title'] ?? '').toString(),
+                                ),
+                              ),
+                            ] else
+                              const Padding(
+                                padding: EdgeInsets.symmetric(
+                                    horizontal: 8, vertical: 6),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(Icons.no_photography_outlined,
+                                        size: 16, color: Colors.grey),
+                                    SizedBox(width: 4),
+                                    Text(
+                                      'Receipt Deleted',
+                                      style: TextStyle(
+                                          fontSize: 12, color: Colors.grey),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            if (status == 'pending_admin') ...[
+                              FilledButton(
+                                onPressed: () => doc.reference
+                                    .update({'status': 'approved_admin'}),
+                                child: const Text('Approve'),
+                              ),
+                              OutlinedButton(
+                                onPressed: () =>
+                                    _showAdminRejectDialog(context, doc),
+                                child: const Text('Reject'),
+                              ),
+                            ],
+                            if (status == 'rejected_accountant')
+                              ElevatedButton.icon(
+                                style: ElevatedButton.styleFrom(
+                                    backgroundColor: Colors.orange.shade800),
+                                onPressed: () =>
+                                    _showAdminCorrectionDialog(context, doc),
+                                icon: const Icon(Icons.edit,
+                                    color: Colors.white, size: 16),
+                                label: const Text(
+                                  'Correct & Re-Approve',
+                                  style: TextStyle(color: Colors.white),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDeptWiseExpTab({
+    required Map<String, double> sortedDeptTotals,
+    required Map<String, double> deptPaidTotals,
+    required Map<String, int> deptCounts,
+  }) {
+    final totalAll = sortedDeptTotals.values.fold<double>(0, (s, v) => s + v);
+    final entries = sortedDeptTotals.entries.toList();
+
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Card(
+            color: const Color(0xFFE8F5E9),
+            elevation: 0,
+            child: ListTile(
+              leading: const CircleAvatar(
+                backgroundColor: Color(0xFF1B5E20),
+                child: Icon(Icons.account_tree_rounded, color: Colors.white),
+              ),
+              title: const Text(
+                'Department-Wise Expenses',
+                style: TextStyle(fontWeight: FontWeight.bold),
+              ),
+              subtitle: Text(
+                '${entries.length} Active Departments • Total Spend: Rs.${totalAll.toStringAsFixed(0)}',
+              ),
+              trailing: TextButton(
+                onPressed: () => widget.onNavigateToTab(1),
+                child: const Text('All Bills'),
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+          if (entries.isEmpty)
+            const Card(
+              child: Padding(
+                padding: EdgeInsets.all(24),
+                child: Center(
+                    child: Text('No department expense data available yet.')),
+              ),
+            )
+          else ...[
+            GraphicalBreakdownCard(
+              heading: 'Department-Wise Expense Breakdown',
+              values: sortedDeptTotals,
+              palette: const [
+                Color(0xFF1E88E5),
+                Color(0xFF43A047),
+                Color(0xFFFB8C00),
+                Color(0xFF8E24AA),
+                Color(0xFFE53935),
+                Color(0xFF00897B),
+              ],
+            ),
+            const SizedBox(height: 8),
+            ...entries.map((e) {
+              final dept = e.key;
+              final claimed = e.value;
+              final paid = deptPaidTotals[dept] ?? 0;
+              final count = deptCounts[dept] ?? 0;
+              final color = getDepartmentColor(dept);
+              return Card(
+                margin: const EdgeInsets.symmetric(vertical: 4),
+                child: ListTile(
+                  leading: CircleAvatar(
+                    backgroundColor: color,
+                    child: Icon(getDepartmentIcon(dept),
+                        color: Colors.white, size: 20),
+                  ),
+                  title: Text(dept,
+                      style: const TextStyle(fontWeight: FontWeight.bold)),
+                  subtitle: Text(
+                    '$count Request(s) • Paid: Rs.${paid.toStringAsFixed(0)} • Pending: Rs.${(claimed - paid).clamp(0, double.infinity).toStringAsFixed(0)}',
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  trailing: Text(
+                    'Rs.${claimed.toStringAsFixed(0)}',
+                    style: TextStyle(
+                      fontWeight: FontWeight.bold,
+                      fontSize: 14,
+                      color: color,
+                    ),
+                  ),
+                  onTap: () => widget.onNavigateToTab(1),
+                ),
+              );
+            }),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCategoryWiseExpTab({
+    required Map<String, double> sortedCatTotals,
+    required Map<String, double> catPaidTotals,
+    required Map<String, int> catCounts,
+  }) {
+    final totalAll = sortedCatTotals.values.fold<double>(0, (s, v) => s + v);
+    final entries = sortedCatTotals.entries.toList();
+
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Card(
+            color: const Color(0xFFE0F2F1),
+            elevation: 0,
+            child: ListTile(
+              leading: const CircleAvatar(
+                backgroundColor: Color(0xFF00695C),
+                child: Icon(Icons.pie_chart_rounded, color: Colors.white),
+              ),
+              title: const Text(
+                'Category-Wise Expenses',
+                style: TextStyle(fontWeight: FontWeight.bold),
+              ),
+              subtitle: Text(
+                '${entries.length} Active Categories • Total Spend: Rs.${totalAll.toStringAsFixed(0)}',
+              ),
+              trailing: TextButton(
+                onPressed: () => widget.onNavigateToTab(4),
+                child: const Text('Reports'),
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+          if (entries.isEmpty)
+            const Card(
+              child: Padding(
+                padding: EdgeInsets.all(24),
+                child: Center(
+                    child: Text('No category expense data available yet.')),
+              ),
+            )
+          else ...[
+            GraphicalBreakdownCard(
+              heading: 'Category-Wise Spend Analytics',
+              values: sortedCatTotals,
+              palette: const [
+                Color(0xFF00897B),
+                Color(0xFF3949AB),
+                Color(0xFFD81B60),
+                Color(0xFFF4511E),
+                Color(0xFF43A047),
+              ],
+            ),
+            const SizedBox(height: 8),
+            ...entries.map((e) {
+              final cat = e.key;
+              final claimed = e.value;
+              final paid = catPaidTotals[cat] ?? 0;
+              final count = catCounts[cat] ?? 0;
+              final pct = totalAll > 0
+                  ? ((claimed / totalAll) * 100).toStringAsFixed(1)
+                  : '0.0';
+              return Card(
+                margin: const EdgeInsets.symmetric(vertical: 4),
+                child: ListTile(
+                  leading: CircleAvatar(
+                    backgroundColor: const Color(0xFF00695C),
+                    child: Icon(getCategoryIcon(cat),
+                        color: Colors.white, size: 20),
+                  ),
+                  title: Text(cat,
+                      style: const TextStyle(fontWeight: FontWeight.bold)),
+                  subtitle: Text(
+                    '$count Request(s) • Paid: Rs.${paid.toStringAsFixed(0)} • Share: $pct%',
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  trailing: Text(
+                    'Rs.${claimed.toStringAsFixed(0)}',
+                    style: const TextStyle(
+                      fontWeight: FontWeight.bold,
+                      fontSize: 14,
+                      color: Color(0xFF00695C),
+                    ),
+                  ),
+                ),
+              );
+            }),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildRegEmployeesTab(List<QueryDocumentSnapshot> userDocs) {
+    int employeeCount = 0;
+    int accountantCount = 0;
+    int adminCount = 0;
+    for (final doc in userDocs) {
+      final u = doc.data() as ExpenseRecord;
+      final role = (u['role'] ?? 'employee').toString();
+      if (role == 'admin') {
+        adminCount++;
+      } else if (role == 'accountant') {
+        accountantCount++;
+      } else {
+        employeeCount++;
+      }
+    }
+
+    final filteredUsers = userDocs.where((doc) {
+      if (_empSearchQuery.trim().isEmpty) return true;
+      final u = doc.data() as ExpenseRecord;
+      final q = _empSearchQuery.toLowerCase();
+      final hay = '${u['name']} ${u['email']} ${u['department']} ${u['role']}'
+          .toLowerCase();
+      return hay.contains(q);
+    }).toList();
+
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Card(
+            color: const Color(0xFFE3F2FD),
+            elevation: 0,
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      const CircleAvatar(
+                        backgroundColor: Color(0xFF1565C0),
+                        child: Icon(Icons.people_rounded, color: Colors.white),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Total Registered Employees: ${userDocs.length}',
+                              style: const TextStyle(
+                                fontWeight: FontWeight.bold,
+                                fontSize: 15,
+                              ),
+                            ),
+                            Text(
+                              'Employees: $employeeCount • Accountants: $accountantCount • Admins: $adminCount',
+                              style: const TextStyle(
+                                  fontSize: 12, color: Colors.black54),
+                            ),
+                          ],
+                        ),
+                      ),
+                      FilledButton.tonalIcon(
+                        onPressed: () => widget.onNavigateToTab(3),
+                        icon: const Icon(Icons.person_add, size: 16),
+                        label: const Text('Manage'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            decoration: const InputDecoration(
+              hintText: 'Search registered employee by name, dept, or email...',
+              prefixIcon: Icon(Icons.search),
+              isDense: true,
+              filled: true,
+              fillColor: Colors.white,
+              border: OutlineInputBorder(),
+            ),
+            onChanged: (v) => setState(() => _empSearchQuery = v),
+          ),
+          const SizedBox(height: 8),
+          if (filteredUsers.isEmpty)
+            const Card(
+              child: Padding(
+                padding: EdgeInsets.all(24),
+                child: Center(child: Text('No registered employees found.')),
+              ),
+            )
+          else
+            ListView.builder(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              itemCount: filteredUsers.length,
+              itemBuilder: (context, i) {
+                final u = filteredUsers[i].data() as ExpenseRecord;
+                final name = (u['name'] ?? 'Unknown').toString();
+                final dept = (u['department'] ?? 'Unassigned').toString();
+                final role = (u['role'] ?? 'employee').toString();
+                final email = (u['email'] ?? '').toString();
+                final photoUrl = (u['photoUrl'] ?? '').toString();
+                final lastLogin = u['lastLoginAt'] as Timestamp?;
+                return Card(
+                  margin: const EdgeInsets.symmetric(vertical: 4),
+                  child: ListTile(
+                    leading: buildUserAvatar(
+                      photoUrl: photoUrl,
+                      fallbackName: name,
+                      bgColor: getDepartmentColor(dept),
+                      radius: 20,
+                    ),
+                    title: Text(name,
+                        style: const TextStyle(fontWeight: FontWeight.bold)),
+                    subtitle: Text(
+                      '$dept • $email\nLast Login: ${formatDateTime(lastLogin)}',
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                    isThreeLine: true,
+                    trailing: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 8, vertical: 4),
+                      decoration: BoxDecoration(
+                        color: role == 'admin'
+                            ? Colors.purple.shade50
+                            : role == 'accountant'
+                                ? Colors.blue.shade50
+                                : Colors.green.shade50,
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Text(
+                        role.toUpperCase(),
+                        style: TextStyle(
+                          fontSize: 10,
+                          fontWeight: FontWeight.bold,
+                          color: role == 'admin'
+                              ? Colors.purple.shade800
+                              : role == 'accountant'
+                                  ? Colors.blue.shade800
+                                  : Colors.green.shade800,
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDepartmentsSummaryTab({
+    required List<QueryDocumentSnapshot> deptDocs,
+    required List<QueryDocumentSnapshot> userDocs,
+    required Map<String, double> deptTotals,
+    required Map<String, double> deptPaidTotals,
+    required Map<String, int> deptCounts,
+  }) {
+    final Map<String, int> staffPerDept = {};
+    for (final doc in userDocs) {
+      final u = doc.data() as ExpenseRecord;
+      final d = (u['department'] ?? '').toString();
+      if (d.isNotEmpty) {
+        staffPerDept[d] = (staffPerDept[d] ?? 0) + 1;
+      }
+    }
+
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Card(
+            color: const Color(0xFFE8F5E9),
+            elevation: 0,
+            child: ListTile(
+              leading: const CircleAvatar(
+                backgroundColor: Color(0xFF1B5E20),
+                child: Icon(Icons.apartment_rounded, color: Colors.white),
+              ),
+              title: Text(
+                'Total Departments: ${deptDocs.length}',
+                style: const TextStyle(fontWeight: FontWeight.bold),
+              ),
+              subtitle: const Text(
+                  'Registered BAMS College & Hospital Departments'),
+              trailing: FilledButton.tonalIcon(
+                onPressed: () => widget.onNavigateToTab(2),
+                icon: const Icon(Icons.add, size: 16),
+                label: const Text('Manage'),
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+          if (deptDocs.isEmpty)
+            const Card(
+              child: Padding(
+                padding: EdgeInsets.all(24),
+                child: Center(child: Text('No departments registered yet.')),
+              ),
+            )
+          else
+            ListView.builder(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              itemCount: deptDocs.length,
+              itemBuilder: (context, i) {
+                final data = deptDocs[i].data() as ExpenseRecord;
+                final name = (data['name'] ?? '').toString();
+                final staffCount = staffPerDept[name] ?? 0;
+                final reqCount = deptCounts[name] ?? 0;
+                final totalSpent = deptTotals[name] ?? 0;
+                final totalPaid = deptPaidTotals[name] ?? 0;
+                final color = getDepartmentColor(name);
+                return Card(
+                  margin: const EdgeInsets.symmetric(vertical: 4),
+                  child: ListTile(
+                    leading: CircleAvatar(
+                      backgroundColor: color,
+                      child: Icon(getDepartmentIcon(name),
+                          color: Colors.white, size: 20),
+                    ),
+                    title: Text(name,
+                        style: const TextStyle(fontWeight: FontWeight.bold)),
+                    subtitle: Text(
+                      'Staff: $staffCount • Requests: $reqCount • Paid: Rs.${totalPaid.toStringAsFixed(0)}',
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                    trailing: Text(
+                      'Rs.${totalSpent.toStringAsFixed(0)}',
+                      style: TextStyle(
+                        fontWeight: FontWeight.bold,
+                        color: color,
+                      ),
+                    ),
+                    onTap: () => widget.onNavigateToTab(1),
+                  ),
+                );
+              },
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCategoriesSummaryTab({
+    required BuildContext context,
+    required List<String> allCategories,
+    required List<QueryDocumentSnapshot> customCatDocs,
+    required Map<String, double> catTotals,
+    required Map<String, int> catCounts,
+  }) {
+    final Map<String, DocumentReference> customCatRefs = {};
+    for (final doc in customCatDocs) {
+      final d = doc.data() as ExpenseRecord;
+      final n = (d['name'] ?? '').toString().trim();
+      if (n.isNotEmpty) customCatRefs[n.toLowerCase()] = doc.reference;
+    }
+
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Card(
+            color: const Color(0xFFF3E5F5),
+            elevation: 0,
+            child: ListTile(
+              leading: const CircleAvatar(
+                backgroundColor: Color(0xFF6A1B9A),
+                child: Icon(Icons.category_rounded, color: Colors.white),
+              ),
+              title: Text(
+                'Total Categories: ${allCategories.length}',
+                style: const TextStyle(fontWeight: FontWeight.bold),
+              ),
+              subtitle: Text(
+                '${expenseCategories.length} Default • ${customCatDocs.length} Custom',
+              ),
+              trailing: FilledButton.tonalIcon(
+                onPressed: () => _showAddCategoryDialog(context),
+                icon: const Icon(Icons.add, size: 16),
+                label: const Text('Add'),
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+          ListView.builder(
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            itemCount: allCategories.length,
+            itemBuilder: (context, i) {
+              final name = allCategories[i];
+              final reqCount = catCounts[name] ?? 0;
+              final spent = catTotals[name] ?? 0;
+              final customRef = customCatRefs[name.toLowerCase()];
+              return Card(
+                margin: const EdgeInsets.symmetric(vertical: 4),
+                child: ListTile(
+                  leading: CircleAvatar(
+                    backgroundColor: const Color(0xFF6A1B9A),
+                    child: Icon(getCategoryIcon(name),
+                        color: Colors.white, size: 20),
+                  ),
+                  title: Text(name,
+                      style: const TextStyle(fontWeight: FontWeight.bold)),
+                  subtitle: Text(
+                    '$reqCount Expense(s) • Total: Rs.${spent.toStringAsFixed(0)}',
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  trailing: customRef != null
+                      ? IconButton(
+                          icon: const Icon(Icons.delete_outline,
+                              color: Colors.red),
+                          tooltip: 'Delete Custom Category',
+                          onPressed: () => customRef.delete(),
+                        )
+                      : const Chip(
+                          label:
+                              Text('Default', style: TextStyle(fontSize: 10)),
+                          visualDensity: VisualDensity.compact,
+                        ),
+                ),
+              );
+            },
+          ),
+        ],
+      ),
     );
   }
 }
@@ -2171,7 +3481,7 @@ class _AdminDepartmentWiseViewTabState
               return DropdownButtonFormField<String>(
                 value: depts.contains(_selectedDept) ? _selectedDept : 'All',
                 decoration: const InputDecoration(
-                  labelText: 'Department Chunein (Sabhi Requests Dekhne Ke Liye)',
+                  labelText: 'Select Department (View All Requests)',
                   border: OutlineInputBorder(),
                 ),
                 items: depts
@@ -2242,7 +3552,7 @@ class _AdminDepartmentWiseViewTabState
                     child: filtered.isEmpty
                         ? const Center(
                             child: Text(
-                                'Is department mein abhi koi request nahi hai.'),
+                                'No expense requests found for this department.'),
                           )
                         : ListView.builder(
                             itemCount: filtered.length,
@@ -2357,7 +3667,7 @@ class _AdminDepartmentsTabState extends State<AdminDepartmentsTab> {
                 child: TextField(
                   controller: _deptCtrl,
                   decoration: const InputDecoration(
-                    labelText: 'BAMS Department Naam (e.g., Panchakarma, OPD)',
+                    labelText: 'BAMS Department Name (e.g., Panchakarma, OPD)',
                     border: OutlineInputBorder(),
                   ),
                 ),
@@ -2385,7 +3695,7 @@ class _AdminDepartmentsTabState extends State<AdminDepartmentsTab> {
                 if (docs.isEmpty) {
                   return const Center(
                       child:
-                          Text('Abhi koi department add nahi kiya gaya hai.'));
+                          Text('No departments have been added yet.'));
                 }
                 return ListView.builder(
                   itemCount: docs.length,
@@ -2450,7 +3760,7 @@ class _AdminUsersTabState extends State<AdminUsersTab> {
     if (picked == null) return;
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Profile photo upload ho rahi hai...')),
+        const SnackBar(content: Text('Uploading profile photo...')),
       );
     }
     final url = await compressAndUploadImage(
@@ -2478,7 +3788,8 @@ class _AdminUsersTabState extends State<AdminUsersTab> {
         _selectedDept == null) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-            content: Text('Sabhi details aur min 6-digit password bharein')),
+            content: Text(
+                'Please fill in all details and enter a password with at least 6 characters.')),
       );
       return;
     }
@@ -2584,7 +3895,7 @@ class _AdminUsersTabState extends State<AdminUsersTab> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           const Text(
-            'Naya Employee / Accountant Banayein',
+            'Create New Employee / Accountant',
             style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
           ),
           const SizedBox(height: 12),
@@ -2779,7 +4090,7 @@ class _AdminUsersTabState extends State<AdminUsersTab> {
                             ScaffoldMessenger.of(context).showSnackBar(
                               SnackBar(
                                 content: Text(
-                                    'Password reset link ${u['email']} par bhej diya gaya hai'),
+                                    'Password reset link has been sent to ${u['email']}.'),
                               ),
                             );
                           }
@@ -2797,7 +4108,952 @@ class _AdminUsersTabState extends State<AdminUsersTab> {
   }
 }
 
-// ---------- TAB 5: REUSABLE REPORTS TAB (USED BY BOTH ADMIN & ACCOUNTANT) ----------
+// ==================== FORMATTED REPORT GENERATORS (PDF, EXCEL, WORD) ====================
+enum ReportFormat { pdf, excel, word }
+
+String _sanitizeFilePart(String input) {
+  final cleaned = input.trim().replaceAll(RegExp(r'[^a-zA-Z0-9]+'), '_');
+  return cleaned.isEmpty ? 'All' : cleaned;
+}
+
+String _xmlEscape(String input) {
+  return input
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;')
+      .replaceAll("'", '&apos;');
+}
+
+String _formatStatusText(String status) {
+  switch (status) {
+    case 'pending_admin':
+      return 'Pending Admin';
+    case 'approved_admin':
+      return 'Approved';
+    case 'paid':
+      return 'Paid';
+    case 'rejected':
+      return 'Admin Rejected';
+    case 'rejected_accountant':
+      return 'Accountant Rejected';
+    default:
+      return status;
+  }
+}
+
+class ReportExportService {
+  static Future<Uint8List> buildPdfBytes({
+    required String title,
+    required String period,
+    required String department,
+    required String category,
+    required List<ExpenseRecord> data,
+  }) async {
+    final header = await buildPdfLetterhead(title);
+    double totalClaimed = 0;
+    double totalPaid = 0;
+    for (final d in data) {
+      totalClaimed += ((d['amount'] ?? 0) as num).toDouble();
+      totalPaid += ((d['paidAmount'] ?? 0) as num).toDouble();
+    }
+    final totalPending = (totalClaimed - totalPaid).clamp(0.0, double.infinity);
+
+    final pdf = pw.Document();
+    final rows = <List<String>>[];
+    for (int i = 0; i < data.length; i++) {
+      final d = data[i];
+      final ts = d['createdAt'] as Timestamp?;
+      final amt = ((d['amount'] ?? 0) as num).toDouble();
+      final paid = ((d['paidAmount'] ?? 0) as num).toDouble();
+      rows.add([
+        '${i + 1}',
+        formatDateTime(ts),
+        (d['department'] ?? '').toString(),
+        (d['category'] ?? '').toString(),
+        (d['userName'] ?? '').toString(),
+        (d['title'] ?? '').toString(),
+        'Rs.${amt.toStringAsFixed(0)}',
+        'Rs.${paid.toStringAsFixed(0)}',
+        _formatStatusText((d['status'] ?? '').toString()),
+      ]);
+    }
+    rows.add([
+      '',
+      '',
+      '',
+      '',
+      '',
+      'GRAND TOTAL (${data.length} Entries)',
+      'Rs.${totalClaimed.toStringAsFixed(0)}',
+      'Rs.${totalPaid.toStringAsFixed(0)}',
+      'Bal: Rs.${totalPending.toStringAsFixed(0)}',
+    ]);
+
+    pdf.addPage(
+      pw.MultiPage(
+        pageFormat: PdfPageFormat.a4.landscape,
+        margin: const pw.EdgeInsets.all(24),
+        footer: (context) => pw.Row(
+          mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+          children: [
+            pw.Text(
+              'RPAM Expenses Manager • Generated ${DateFormat('dd MMM yyyy, hh:mm a').format(DateTime.now())}',
+              style: const pw.TextStyle(fontSize: 8, color: PdfColors.grey700),
+            ),
+            pw.Text(
+              'Page ${context.pageNumber} of ${context.pagesCount}',
+              style: const pw.TextStyle(fontSize: 8, color: PdfColors.grey700),
+            ),
+          ],
+        ),
+        build: (context) => [
+          header,
+          pw.Container(
+            padding: const pw.EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            decoration: pw.BoxDecoration(
+              color: PdfColor.fromHex('#F1F8E9'),
+              border: pw.Border.all(color: PdfColor.fromHex('#C5E1A5')),
+              borderRadius: pw.BorderRadius.circular(4),
+            ),
+            child: pw.Row(
+              mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+              children: [
+                pw.Text(
+                  'Period: $period   |   Department: $department   |   Category: $category',
+                  style: pw.TextStyle(
+                      fontSize: 9, fontWeight: pw.FontWeight.bold),
+                ),
+                pw.Text(
+                  'Entries: ${data.length}   |   Claimed: Rs.${totalClaimed.toStringAsFixed(0)}   |   Paid: Rs.${totalPaid.toStringAsFixed(0)}',
+                  style: pw.TextStyle(
+                      fontSize: 9,
+                      fontWeight: pw.FontWeight.bold,
+                      color: PdfColor.fromHex('#1B5E20')),
+                ),
+              ],
+            ),
+          ),
+          pw.SizedBox(height: 10),
+          pw.TableHelper.fromTextArray(
+            headerStyle: pw.TextStyle(
+              fontWeight: pw.FontWeight.bold,
+              fontSize: 8.5,
+              color: PdfColors.white,
+            ),
+            headerDecoration: pw.BoxDecoration(
+              color: PdfColor.fromHex('#1B5E20'),
+            ),
+            cellStyle: const pw.TextStyle(fontSize: 8),
+            oddRowDecoration: pw.BoxDecoration(
+              color: PdfColor.fromHex('#F7FAF7'),
+            ),
+            border: pw.TableBorder.all(
+              color: PdfColors.grey400,
+              width: 0.5,
+            ),
+            cellAlignments: {
+              0: pw.Alignment.center,
+              6: pw.Alignment.centerRight,
+              7: pw.Alignment.centerRight,
+            },
+            headers: [
+              'Sr.',
+              'Date & Time',
+              'Department',
+              'Category',
+              'Employee',
+              'Expense Title',
+              'Claimed',
+              'Paid',
+              'Status',
+            ],
+            data: rows,
+          ),
+          pw.SizedBox(height: 28),
+          pw.Row(
+            mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+            children: [
+              pw.Column(
+                children: [
+                  pw.Container(width: 140, height: 0.8, color: PdfColors.black),
+                  pw.SizedBox(height: 4),
+                  pw.Text('Prepared By', style: const pw.TextStyle(fontSize: 9)),
+                ],
+              ),
+              pw.Column(
+                children: [
+                  pw.Container(width: 140, height: 0.8, color: PdfColors.black),
+                  pw.SizedBox(height: 4),
+                  pw.Text('Verified By (Accountant)',
+                      style: const pw.TextStyle(fontSize: 9)),
+                ],
+              ),
+              pw.Column(
+                children: [
+                  pw.Container(width: 150, height: 0.8, color: PdfColors.black),
+                  pw.SizedBox(height: 4),
+                  pw.Text('Approved By (Principal / Admin)',
+                      style: const pw.TextStyle(fontSize: 9)),
+                ],
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+    return pdf.save();
+  }
+
+  static Uint8List buildExcelBytes({
+    required String title,
+    required String period,
+    required String department,
+    required String category,
+    required List<ExpenseRecord> data,
+  }) {
+    final excel = xl.Excel.createExcel();
+    const sheetName = 'ExpenseReport';
+    final sheet = excel[sheetName];
+    excel.setDefaultSheet(sheetName);
+    if (excel.tables.containsKey('Sheet1')) {
+      excel.delete('Sheet1');
+    }
+
+    appendExcelLetterhead(sheet, title);
+    sheet.appendRow([
+      xl.TextCellValue(
+          'Period: $period | Department: $department | Category: $category | Entries: ${data.length}')
+    ]);
+    sheet.appendRow([xl.TextCellValue('')]);
+
+    final headerRowIndex = sheet.maxRows;
+    sheet.appendRow([
+      xl.TextCellValue('Sr. No.'),
+      xl.TextCellValue('Date & Time'),
+      xl.TextCellValue('Department'),
+      xl.TextCellValue('Category'),
+      xl.TextCellValue('Employee'),
+      xl.TextCellValue('Bill No'),
+      xl.TextCellValue('Expense Title'),
+      xl.TextCellValue('Claimed Amount (Rs)'),
+      xl.TextCellValue('Paid Amount (Rs)'),
+      xl.TextCellValue('Payment Mode'),
+      xl.TextCellValue('Status'),
+    ]);
+
+    final boldStyle = xl.CellStyle(bold: true);
+    for (int c = 0; c < 11; c++) {
+      sheet
+          .cell(xl.CellIndex.indexByColumnRow(
+              columnIndex: c, rowIndex: headerRowIndex))
+          .cellStyle = boldStyle;
+    }
+
+    double totalClaimed = 0;
+    double totalPaid = 0;
+    for (int i = 0; i < data.length; i++) {
+      final d = data[i];
+      final ts = d['createdAt'] as Timestamp?;
+      final amt = ((d['amount'] ?? 0) as num).toDouble();
+      final paid = ((d['paidAmount'] ?? 0) as num).toDouble();
+      totalClaimed += amt;
+      totalPaid += paid;
+      sheet.appendRow([
+        xl.IntCellValue(i + 1),
+        xl.TextCellValue(formatDateTime(ts)),
+        xl.TextCellValue((d['department'] ?? '').toString()),
+        xl.TextCellValue((d['category'] ?? '').toString()),
+        xl.TextCellValue((d['userName'] ?? '').toString()),
+        xl.TextCellValue((d['billNo'] ?? '').toString()),
+        xl.TextCellValue((d['title'] ?? '').toString()),
+        xl.DoubleCellValue(amt),
+        xl.DoubleCellValue(paid),
+        xl.TextCellValue((d['paymentMode'] ?? '').toString()),
+        xl.TextCellValue(_formatStatusText((d['status'] ?? '').toString())),
+      ]);
+    }
+
+    final totalRowIndex = sheet.maxRows;
+    sheet.appendRow([
+      xl.TextCellValue(''),
+      xl.TextCellValue(''),
+      xl.TextCellValue(''),
+      xl.TextCellValue(''),
+      xl.TextCellValue(''),
+      xl.TextCellValue(''),
+      xl.TextCellValue('GRAND TOTAL'),
+      xl.DoubleCellValue(totalClaimed),
+      xl.DoubleCellValue(totalPaid),
+      xl.TextCellValue(''),
+      xl.TextCellValue(
+          'Pending: Rs.${(totalClaimed - totalPaid).clamp(0.0, double.infinity).toStringAsFixed(0)}'),
+    ]);
+    for (int c = 6; c <= 10; c++) {
+      sheet
+          .cell(xl.CellIndex.indexByColumnRow(
+              columnIndex: c, rowIndex: totalRowIndex))
+          .cellStyle = boldStyle;
+    }
+
+    final encoded = excel.encode();
+    return Uint8List.fromList(encoded ?? <int>[]);
+  }
+
+  static Uint8List buildWordDocxBytes({
+    required String title,
+    required String period,
+    required String department,
+    required String category,
+    required List<ExpenseRecord> data,
+  }) {
+    double totalClaimed = 0;
+    double totalPaid = 0;
+    for (final d in data) {
+      totalClaimed += ((d['amount'] ?? 0) as num).toDouble();
+      totalPaid += ((d['paidAmount'] ?? 0) as num).toDouble();
+    }
+    final totalPending = (totalClaimed - totalPaid).clamp(0.0, double.infinity);
+
+    String para(
+      String text, {
+      bool bold = false,
+      int sizeHalfPt = 20,
+      String align = 'left',
+      String colorHex = '000000',
+      int spaceAfter = 60,
+    }) {
+      return '<w:p><w:pPr><w:jc w:val="$align"/><w:spacing w:after="$spaceAfter"/></w:pPr>'
+          '<w:r><w:rPr>${bold ? '<w:b/>' : ''}<w:color w:val="$colorHex"/>'
+          '<w:sz w:val="$sizeHalfPt"/><w:szCs w:val="$sizeHalfPt"/></w:rPr>'
+          '<w:t xml:space="preserve">${_xmlEscape(text)}</w:t></w:r></w:p>';
+    }
+
+    String cell(
+      String text, {
+      bool bold = false,
+      String? fillHex,
+      String colorHex = '000000',
+      String align = 'left',
+      int sizeHalfPt = 17,
+    }) {
+      final shd = fillHex != null
+          ? '<w:shd w:val="clear" w:color="auto" w:fill="$fillHex"/>'
+          : '';
+      return '<w:tc><w:tcPr>$shd<w:tcMar>'
+          '<w:top w:w="70" w:type="dxa"/><w:bottom w:w="70" w:type="dxa"/>'
+          '<w:left w:w="90" w:type="dxa"/><w:right w:w="90" w:type="dxa"/>'
+          '</w:tcMar></w:tcPr>'
+          '${para(text, bold: bold, sizeHalfPt: sizeHalfPt, align: align, colorHex: colorHex, spaceAfter: 0)}'
+          '</w:tc>';
+    }
+
+    final tableRows = StringBuffer();
+    tableRows.writeln('<w:tr>');
+    for (final h in [
+      'Sr.',
+      'Date & Time',
+      'Department',
+      'Category',
+      'Employee',
+      'Expense Title',
+      'Claimed',
+      'Paid',
+      'Status',
+    ]) {
+      tableRows.writeln(
+        cell(h, bold: true, fillHex: '1B5E20', colorHex: 'FFFFFF', align: 'center'),
+      );
+    }
+    tableRows.writeln('</w:tr>');
+
+    for (int i = 0; i < data.length; i++) {
+      final d = data[i];
+      final ts = d['createdAt'] as Timestamp?;
+      final amt = ((d['amount'] ?? 0) as num).toDouble();
+      final paid = ((d['paidAmount'] ?? 0) as num).toDouble();
+      final rowFill = i.isOdd ? 'F4F8F4' : null;
+      tableRows.writeln('<w:tr>');
+      tableRows.writeln(cell('${i + 1}', fillHex: rowFill, align: 'center'));
+      tableRows.writeln(cell(formatDateTime(ts), fillHex: rowFill));
+      tableRows
+          .writeln(cell((d['department'] ?? '').toString(), fillHex: rowFill));
+      tableRows
+          .writeln(cell((d['category'] ?? '').toString(), fillHex: rowFill));
+      tableRows
+          .writeln(cell((d['userName'] ?? '').toString(), fillHex: rowFill));
+      tableRows.writeln(cell((d['title'] ?? '').toString(), fillHex: rowFill));
+      tableRows.writeln(cell('Rs.${amt.toStringAsFixed(0)}',
+          fillHex: rowFill, align: 'right'));
+      tableRows.writeln(cell('Rs.${paid.toStringAsFixed(0)}',
+          fillHex: rowFill, align: 'right'));
+      tableRows.writeln(cell(
+          _formatStatusText((d['status'] ?? '').toString()),
+          fillHex: rowFill));
+      tableRows.writeln('</w:tr>');
+    }
+
+    tableRows.writeln('<w:tr>');
+    tableRows.writeln(cell('', fillHex: 'E8F5E9'));
+    tableRows.writeln(cell('', fillHex: 'E8F5E9'));
+    tableRows.writeln(cell('', fillHex: 'E8F5E9'));
+    tableRows.writeln(cell('', fillHex: 'E8F5E9'));
+    tableRows.writeln(cell('', fillHex: 'E8F5E9'));
+    tableRows.writeln(cell('GRAND TOTAL (${data.length} Entries)',
+        bold: true, fillHex: 'E8F5E9'));
+    tableRows.writeln(cell('Rs.${totalClaimed.toStringAsFixed(0)}',
+        bold: true, fillHex: 'E8F5E9', align: 'right'));
+    tableRows.writeln(cell('Rs.${totalPaid.toStringAsFixed(0)}',
+        bold: true, fillHex: 'E8F5E9', align: 'right'));
+    tableRows.writeln(cell('Bal: Rs.${totalPending.toStringAsFixed(0)}',
+        bold: true, fillHex: 'E8F5E9'));
+    tableRows.writeln('</w:tr>');
+
+    final documentXml = '''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    ${para("Shri Baliraja Shikshan Sanstha, Someshwar's", sizeHalfPt: 20, align: 'center', spaceAfter: 40)}
+    ${para('RAMRAO PATIL AYURVED MAHAVIDYALAYA & RUGNALAYA', bold: true, sizeHalfPt: 28, align: 'center', colorHex: '8B0000', spaceAfter: 40)}
+    ${para('BUS STAND ROAD, PURNA-431511 TQ. PURNA DIST. PARBHANI | Mob: 7620515721, 8007002174 | Email: rpampp@gmail.com', sizeHalfPt: 16, align: 'center', colorHex: '444444', spaceAfter: 40)}
+    ${para('1) Recognized by NCISM, New Delhi   |   2) Affiliated to Maharashtra University of Health Sciences, Nashik', sizeHalfPt: 16, align: 'center', colorHex: '444444', spaceAfter: 100)}
+    ${para(title, bold: true, sizeHalfPt: 24, align: 'center', colorHex: '1B5E20', spaceAfter: 80)}
+    ${para('Date: ${DateFormat('dd/MM/yyyy').format(DateTime.now())}   |   Period: $period   |   Department: $department   |   Category: $category', bold: true, sizeHalfPt: 18, align: 'center', spaceAfter: 60)}
+    ${para('Entries: ${data.length}   |   Total Claimed: Rs.${totalClaimed.toStringAsFixed(0)}   |   Total Paid: Rs.${totalPaid.toStringAsFixed(0)}   |   Pending: Rs.${totalPending.toStringAsFixed(0)}', bold: true, sizeHalfPt: 18, align: 'center', colorHex: '1B5E20', spaceAfter: 140)}
+    <w:tbl>
+      <w:tblPr>
+        <w:tblW w:w="15400" w:type="dxa"/>
+        <w:tblBorders>
+          <w:top w:val="single" w:sz="6" w:space="0" w:color="999999"/>
+          <w:left w:val="single" w:sz="6" w:space="0" w:color="999999"/>
+          <w:bottom w:val="single" w:sz="6" w:space="0" w:color="999999"/>
+          <w:right w:val="single" w:sz="6" w:space="0" w:color="999999"/>
+          <w:insideH w:val="single" w:sz="4" w:space="0" w:color="CCCCCC"/>
+          <w:insideV w:val="single" w:sz="4" w:space="0" w:color="CCCCCC"/>
+        </w:tblBorders>
+      </w:tblPr>
+      $tableRows
+    </w:tbl>
+    ${para('', spaceAfter: 360)}
+    ${para('Prepared By: ___________________          Verified By (Accountant): ___________________          Approved By (Principal / Admin): ___________________', sizeHalfPt: 18, align: 'center', spaceAfter: 40)}
+    <w:sectPr>
+      <w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/>
+      <w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720"/>
+    </w:sectPr>
+  </w:body>
+</w:document>''';
+
+    const contentTypesXml =
+        '''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>''';
+
+    const relsXml = '''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>''';
+
+    final archive = Archive();
+    void addXml(String name, String content) {
+      final bytes = utf8.encode(content);
+      archive.addFile(ArchiveFile(name, bytes.length, bytes));
+    }
+
+    addXml('[Content_Types].xml', contentTypesXml);
+    addXml('_rels/.rels', relsXml);
+    addXml('word/document.xml', documentXml);
+
+    final zipped = ZipEncoder().encode(archive);
+    return Uint8List.fromList(zipped ?? <int>[]);
+  }
+
+  static Future<File> saveFile({
+    required Uint8List bytes,
+    required String fileName,
+  }) async {
+    Directory? targetDir;
+    try {
+      targetDir = await getDownloadsDirectory();
+    } catch (_) {}
+    if (targetDir == null) {
+      try {
+        targetDir = await getExternalStorageDirectory();
+      } catch (_) {}
+    }
+    targetDir ??= await getApplicationDocumentsDirectory();
+
+    final reportsDir = Directory('${targetDir.path}/RPAM_Reports');
+    if (!await reportsDir.exists()) {
+      await reportsDir.create(recursive: true);
+    }
+    final file = File('${reportsDir.path}/$fileName');
+    await file.writeAsBytes(bytes, flush: true);
+    return file;
+  }
+}
+
+// ==================== REPORT PREVIEW SCREEN (PRINT / DOWNLOAD / SHARE / VIEW) ====================
+class ReportPreviewScreen extends StatefulWidget {
+  final String title;
+  final String period;
+  final String department;
+  final String category;
+  final List<ExpenseRecord> data;
+  final ReportFormat initialFormat;
+
+  const ReportPreviewScreen({
+    super.key,
+    required this.title,
+    required this.period,
+    required this.department,
+    required this.category,
+    required this.data,
+    this.initialFormat = ReportFormat.pdf,
+  });
+
+  @override
+  State<ReportPreviewScreen> createState() => _ReportPreviewScreenState();
+}
+
+class _ReportPreviewScreenState extends State<ReportPreviewScreen> {
+  late ReportFormat _format;
+  bool _busy = false;
+  Uint8List? _cachedPdfBytes;
+
+  @override
+  void initState() {
+    super.initState();
+    _format = widget.initialFormat;
+  }
+
+  String _fileNameFor(ReportFormat fmt) {
+    final ext = fmt == ReportFormat.pdf
+        ? 'pdf'
+        : fmt == ReportFormat.excel
+            ? 'xlsx'
+            : 'docx';
+    return 'RPAM_${_sanitizeFilePart(widget.period)}_${_sanitizeFilePart(widget.department)}_${_sanitizeFilePart(widget.category)}_Report.$ext';
+  }
+
+  Future<Uint8List> _getPdfBytes() async {
+    _cachedPdfBytes ??= await ReportExportService.buildPdfBytes(
+      title: widget.title,
+      period: widget.period,
+      department: widget.department,
+      category: widget.category,
+      data: widget.data,
+    );
+    return _cachedPdfBytes!;
+  }
+
+  Future<Uint8List> _getBytesFor(ReportFormat fmt) async {
+    switch (fmt) {
+      case ReportFormat.pdf:
+        return _getPdfBytes();
+      case ReportFormat.excel:
+        return ReportExportService.buildExcelBytes(
+          title: widget.title,
+          period: widget.period,
+          department: widget.department,
+          category: widget.category,
+          data: widget.data,
+        );
+      case ReportFormat.word:
+        return ReportExportService.buildWordDocxBytes(
+          title: widget.title,
+          period: widget.period,
+          department: widget.department,
+          category: widget.category,
+          data: widget.data,
+        );
+    }
+  }
+
+  Future<void> _printDirect() async {
+    setState(() => _busy = true);
+    try {
+      final bytes = await _getPdfBytes();
+      await Printing.layoutPdf(
+        onLayout: (_) async => bytes,
+        name: _fileNameFor(ReportFormat.pdf),
+      );
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+              content: Text('Print error: $e'), backgroundColor: Colors.red),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _downloadCurrent() async {
+    setState(() => _busy = true);
+    try {
+      final bytes = await _getBytesFor(_format);
+      final file = await ReportExportService.saveFile(
+        bytes: bytes,
+        fileName: _fileNameFor(_format),
+      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Report downloaded: ${file.path}'),
+            backgroundColor: Colors.green,
+            action: SnackBarAction(
+              label: 'VIEW',
+              textColor: Colors.white,
+              onPressed: () => OpenFilex.open(file.path),
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+              content: Text('Download error: $e'), backgroundColor: Colors.red),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _shareCurrent() async {
+    setState(() => _busy = true);
+    try {
+      final bytes = await _getBytesFor(_format);
+      final file = await ReportExportService.saveFile(
+        bytes: bytes,
+        fileName: _fileNameFor(_format),
+      );
+      await Share.shareXFiles(
+        [XFile(file.path)],
+        text: '${widget.title} (${_format.name.toUpperCase()})',
+      );
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+              content: Text('Share error: $e'), backgroundColor: Colors.red),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _viewExternal() async {
+    setState(() => _busy = true);
+    try {
+      final bytes = await _getBytesFor(_format);
+      final file = await ReportExportService.saveFile(
+        bytes: bytes,
+        fileName: _fileNameFor(_format),
+      );
+      final result = await OpenFilex.open(file.path);
+      if (result.type != ResultType.done && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'No external app found to open ${_format.name.toUpperCase()} (${result.message}). You can use Preview or Share.',
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+              content: Text('View error: $e'), backgroundColor: Colors.red),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Widget _buildStructuredTablePreview() {
+    double totalClaimed = 0;
+    double totalPaid = 0;
+    for (final d in widget.data) {
+      totalClaimed += ((d['amount'] ?? 0) as num).toDouble();
+      totalPaid += ((d['paidAmount'] ?? 0) as num).toDouble();
+    }
+
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(14),
+      child: Card(
+        elevation: 2,
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text(
+                "Shri Baliraja Shikshan Sanstha, Someshwar's",
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 11, color: Colors.black54),
+              ),
+              const Text(
+                'RAMRAO PATIL AYURVED MAHAVIDYALAYA & RUGNALAYA',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.bold,
+                  color: Color(0xFF8B0000),
+                ),
+              ),
+              const Text(
+                'Purna-431511, Dist. Parbhani • Recognized by NCISM & Affiliated to MUHS Nashik',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 10, color: Colors.black54),
+              ),
+              const Divider(height: 18),
+              Text(
+                '${widget.title} (${_format == ReportFormat.excel ? 'Excel .xlsx' : 'Word .docx'} Preview)',
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  fontWeight: FontWeight.bold,
+                  fontSize: 13,
+                  color: Color(0xFF1B5E20),
+                ),
+              ),
+              const SizedBox(height: 6),
+              Container(
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFF1F8E9),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(
+                  'Period: ${widget.period}  |  Dept: ${widget.department}  |  Category: ${widget.category}\n'
+                  'Entries: ${widget.data.length}  |  Claimed: Rs.${totalClaimed.toStringAsFixed(0)}  |  Paid: Rs.${totalPaid.toStringAsFixed(0)}',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                      fontSize: 11, fontWeight: FontWeight.w600),
+                ),
+              ),
+              const SizedBox(height: 12),
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: DataTable(
+                  headingRowColor: WidgetStateProperty.all(
+                      const Color(0xFF1B5E20)),
+                  headingTextStyle: const TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.bold,
+                    fontSize: 12,
+                  ),
+                  dataRowMinHeight: 36,
+                  dataRowMaxHeight: 48,
+                  columnSpacing: 16,
+                  border: TableBorder.all(color: Colors.grey.shade300),
+                  columns: const [
+                    DataColumn(label: Text('Sr.')),
+                    DataColumn(label: Text('Date & Time')),
+                    DataColumn(label: Text('Department')),
+                    DataColumn(label: Text('Category')),
+                    DataColumn(label: Text('Employee')),
+                    DataColumn(label: Text('Title')),
+                    DataColumn(label: Text('Claimed'), numeric: true),
+                    DataColumn(label: Text('Paid'), numeric: true),
+                    DataColumn(label: Text('Status')),
+                  ],
+                  rows: [
+                    ...List.generate(widget.data.length, (i) {
+                      final d = widget.data[i];
+                      final ts = d['createdAt'] as Timestamp?;
+                      final amt = ((d['amount'] ?? 0) as num).toDouble();
+                      final paid = ((d['paidAmount'] ?? 0) as num).toDouble();
+                      return DataRow(
+                        color: WidgetStateProperty.all(
+                          i.isOdd ? const Color(0xFFF7FAF7) : Colors.white,
+                        ),
+                        cells: [
+                          DataCell(Text('${i + 1}')),
+                          DataCell(Text(formatDateTime(ts))),
+                          DataCell(Text((d['department'] ?? '').toString())),
+                          DataCell(Text((d['category'] ?? '').toString())),
+                          DataCell(Text((d['userName'] ?? '').toString())),
+                          DataCell(Text((d['title'] ?? '').toString())),
+                          DataCell(Text('Rs.${amt.toStringAsFixed(0)}')),
+                          DataCell(Text('Rs.${paid.toStringAsFixed(0)}')),
+                          DataCell(Text(_formatStatusText(
+                              (d['status'] ?? '').toString()))),
+                        ],
+                      );
+                    }),
+                    DataRow(
+                      color: WidgetStateProperty.all(const Color(0xFFE8F5E9)),
+                      cells: [
+                        const DataCell(Text('')),
+                        const DataCell(Text('')),
+                        const DataCell(Text('')),
+                        const DataCell(Text('')),
+                        const DataCell(Text('')),
+                        const DataCell(Text('GRAND TOTAL',
+                            style: TextStyle(fontWeight: FontWeight.bold))),
+                        DataCell(Text('Rs.${totalClaimed.toStringAsFixed(0)}',
+                            style:
+                                const TextStyle(fontWeight: FontWeight.bold))),
+                        DataCell(Text('Rs.${totalPaid.toStringAsFixed(0)}',
+                            style:
+                                const TextStyle(fontWeight: FontWeight.bold))),
+                        DataCell(Text('${widget.data.length} Entries',
+                            style:
+                                const TextStyle(fontWeight: FontWeight.bold))),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Report Preview'),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.print),
+            tooltip: 'Direct Print',
+            onPressed: _busy ? null : _printDirect,
+          ),
+        ],
+      ),
+      body: Column(
+        children: [
+          Container(
+            color: Colors.white,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            child: Row(
+              children: [
+                const Text('Format:',
+                    style:
+                        TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: SegmentedButton<ReportFormat>(
+                    showSelectedIcon: false,
+                    segments: const [
+                      ButtonSegment(
+                        value: ReportFormat.pdf,
+                        label: Text('PDF'),
+                        icon: Icon(Icons.picture_as_pdf, size: 16),
+                      ),
+                      ButtonSegment(
+                        value: ReportFormat.excel,
+                        label: Text('Excel'),
+                        icon: Icon(Icons.table_chart, size: 16),
+                      ),
+                      ButtonSegment(
+                        value: ReportFormat.word,
+                        label: Text('Word'),
+                        icon: Icon(Icons.description, size: 16),
+                      ),
+                    ],
+                    selected: {_format},
+                    onSelectionChanged: (s) =>
+                        setState(() => _format = s.first),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (_busy) const LinearProgressIndicator(),
+          Expanded(
+            child: _format == ReportFormat.pdf
+                ? PdfPreview(
+                    build: (_) => _getPdfBytes(),
+                    useActions: false,
+                    canChangeOrientation: false,
+                    canChangePageFormat: false,
+                    canDebug: false,
+                    pdfFileName: _fileNameFor(ReportFormat.pdf),
+                  )
+                : _buildStructuredTablePreview(),
+          ),
+          SafeArea(
+            top: false,
+            child: Container(
+              color: Colors.white,
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: FilledButton.icon(
+                      style: FilledButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                      ),
+                      onPressed: _busy ? null : _printDirect,
+                      icon: const Icon(Icons.print, size: 16),
+                      label: const Text('Print',
+                          style: TextStyle(fontSize: 12),
+                          overflow: TextOverflow.ellipsis),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: FilledButton.tonalIcon(
+                      style: FilledButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                      ),
+                      onPressed: _busy ? null : _downloadCurrent,
+                      icon: const Icon(Icons.download, size: 16),
+                      label: const Text('Save',
+                          style: TextStyle(fontSize: 12),
+                          overflow: TextOverflow.ellipsis),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                      ),
+                      onPressed: _busy ? null : _shareCurrent,
+                      icon: const Icon(Icons.share, size: 16),
+                      label: const Text('Share',
+                          style: TextStyle(fontSize: 12),
+                          overflow: TextOverflow.ellipsis),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                      ),
+                      onPressed: _busy ? null : _viewExternal,
+                      icon: const Icon(Icons.open_in_new, size: 16),
+                      label: const Text('View',
+                          style: TextStyle(fontSize: 12),
+                          overflow: TextOverflow.ellipsis),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ---------- TAB 5: REUSABLE REPORTS TAB (DAILY/WEEKLY/MONTHLY/YEARLY + DEPT + CATEGORY + PDF/EXCEL/WORD + PRINT/PREVIEW) ----------
 class AdminReportsTab extends StatefulWidget {
   final String reportPrefix;
   final bool isAdmin;
@@ -2812,8 +5068,11 @@ class AdminReportsTab extends StatefulWidget {
 }
 
 class _AdminReportsTabState extends State<AdminReportsTab> {
-  String _filterType = 'Daily';
+  String _filterType = 'Monthly';
   String _selectedDept = 'All';
+  String _selectedCategory = 'All';
+  ReportFormat _selectedFormat = ReportFormat.pdf;
+  bool _processing = false;
 
   List<QueryDocumentSnapshot> _filterDocSnapshots(
       List<QueryDocumentSnapshot> docs) {
@@ -2823,6 +5082,9 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
     return docs.where((doc) {
       final d = doc.data() as ExpenseRecord;
       if (_selectedDept != 'All' && d['department'] != _selectedDept) {
+        return false;
+      }
+      if (_selectedCategory != 'All' && d['category'] != _selectedCategory) {
         return false;
       }
       final ts = d['createdAt'] as Timestamp?;
@@ -2837,121 +5099,171 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
         return dt.isAfter(sevenDaysAgo);
       } else if (_filterType == 'Monthly') {
         return dt.year == now.year && dt.month == now.month;
+      } else if (_filterType == 'Yearly') {
+        return dt.year == now.year;
       }
       return true;
     }).toList();
   }
 
-  Future<void> _exportExcel(List<ExpenseRecord> data) async {
-    final title =
-        '${widget.reportPrefix} - $_filterType Expense Report ($_selectedDept)';
-    var excel = xl.Excel.createExcel();
-    xl.Sheet sheet = excel['Expenses'];
-    appendExcelLetterhead(sheet, title);
-
-    sheet.appendRow([
-      xl.TextCellValue('Date & Time'),
-      xl.TextCellValue('Department'),
-      xl.TextCellValue('Category'),
-      xl.TextCellValue('Employee'),
-      xl.TextCellValue('Title'),
-      xl.TextCellValue('Claimed Amount'),
-      xl.TextCellValue('Paid Amount'),
-      xl.TextCellValue('Payment Mode'),
-      xl.TextCellValue('Status'),
-    ]);
-
-    for (var d in data) {
-      final ts = d['createdAt'] as Timestamp?;
-      sheet.appendRow([
-        xl.TextCellValue(formatDateTime(ts)),
-        xl.TextCellValue((d['department'] ?? '').toString()),
-        xl.TextCellValue((d['category'] ?? '').toString()),
-        xl.TextCellValue((d['userName'] ?? '').toString()),
-        xl.TextCellValue((d['title'] ?? '').toString()),
-        xl.DoubleCellValue(((d['amount'] ?? 0) as num).toDouble()),
-        xl.DoubleCellValue(((d['paidAmount'] ?? 0) as num).toDouble()),
-        xl.TextCellValue((d['paymentMode'] ?? '').toString()),
-        xl.TextCellValue((d['status'] ?? '').toString()),
-      ]);
-    }
-
-    final bytes = excel.encode();
-    if (bytes == null) return;
-    final dir = await getTemporaryDirectory();
-    final file =
-        File('${dir.path}/RPAM_${_filterType}_${_selectedDept}_Report.xlsx');
-    await file.writeAsBytes(bytes);
-    await Share.shareXFiles(
-      [XFile(file.path)],
-      text: 'RPAM Expenses Manager - Excel Report',
-    );
+  String _reportTitle() {
+    return '${widget.reportPrefix} - $_filterType Expense Report (Dept: $_selectedDept | Category: $_selectedCategory)';
   }
 
-  Future<void> _exportPdf(List<ExpenseRecord> data) async {
-    final title =
-        '${widget.reportPrefix} - $_filterType Expense Report ($_selectedDept)';
-    final header = await buildPdfLetterhead(title);
-    final pdf = pw.Document();
-    pdf.addPage(
-      pw.MultiPage(
-        build: (context) => [
-          header,
-          pw.TableHelper.fromTextArray(
-            headers: [
-              'Date & Time',
-              'Dept',
-              'Employee',
-              'Title',
-              'Amount',
-              'Paid',
-              'Status',
-            ],
-            data: data.map((d) {
-              final ts = d['createdAt'] as Timestamp?;
-              return [
-                formatDateTime(ts),
-                (d['department'] ?? '').toString(),
-                (d['userName'] ?? '').toString(),
-                (d['title'] ?? '').toString(),
-                'Rs.${d['amount']}',
-                'Rs.${d['paidAmount']}',
-                (d['status'] ?? '').toString(),
-              ];
-            }).toList(),
-          ),
-        ],
+  String _fileNameFor(ReportFormat fmt) {
+    final ext = fmt == ReportFormat.pdf
+        ? 'pdf'
+        : fmt == ReportFormat.excel
+            ? 'xlsx'
+            : 'docx';
+    return 'RPAM_${_sanitizeFilePart(_filterType)}_${_sanitizeFilePart(_selectedDept)}_${_sanitizeFilePart(_selectedCategory)}_Report.$ext';
+  }
+
+  Future<Uint8List> _buildBytes(
+      ReportFormat fmt, List<ExpenseRecord> data) async {
+    final title = _reportTitle();
+    switch (fmt) {
+      case ReportFormat.pdf:
+        return ReportExportService.buildPdfBytes(
+          title: title,
+          period: _filterType,
+          department: _selectedDept,
+          category: _selectedCategory,
+          data: data,
+        );
+      case ReportFormat.excel:
+        return ReportExportService.buildExcelBytes(
+          title: title,
+          period: _filterType,
+          department: _selectedDept,
+          category: _selectedCategory,
+          data: data,
+        );
+      case ReportFormat.word:
+        return ReportExportService.buildWordDocxBytes(
+          title: title,
+          period: _filterType,
+          department: _selectedDept,
+          category: _selectedCategory,
+          data: data,
+        );
+    }
+  }
+
+  void _openPreview(List<ExpenseRecord> data, {ReportFormat? format}) {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ReportPreviewScreen(
+          title: _reportTitle(),
+          period: _filterType,
+          department: _selectedDept,
+          category: _selectedCategory,
+          data: data,
+          initialFormat: format ?? _selectedFormat,
+        ),
       ),
     );
-    final dir = await getTemporaryDirectory();
-    final file =
-        File('${dir.path}/RPAM_${_filterType}_${_selectedDept}_Report.pdf');
-    await file.writeAsBytes(await pdf.save());
-    await Share.shareXFiles(
-      [XFile(file.path)],
-      text: 'RPAM Expenses Manager - PDF Report',
-    );
   }
 
-  Future<void> _exportCsv(List<ExpenseRecord> data) async {
-    final title =
-        '${widget.reportPrefix} - $_filterType Expense Report ($_selectedDept)';
-    final buffer = StringBuffer(csvLetterheadHeader(title));
-    buffer.writeln(
-        'Date & Time,Department,Category,Employee,Title,Claimed,Paid,Mode,Status');
-    for (var d in data) {
-      final ts = d['createdAt'] as Timestamp?;
-      buffer.writeln(
-          '"${formatDateTime(ts)}","${d['department']}","${d['category'] ?? ''}","${d['userName']}","${d['title']}",${d['amount']},${d['paidAmount']},"${d['paymentMode'] ?? ''}",${d['status']}');
+  Future<void> _directPrint(List<ExpenseRecord> data) async {
+    setState(() => _processing = true);
+    try {
+      final bytes = await _buildBytes(ReportFormat.pdf, data);
+      await Printing.layoutPdf(
+        onLayout: (_) async => bytes,
+        name: _fileNameFor(ReportFormat.pdf),
+      );
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+              content: Text('Print error: $e'), backgroundColor: Colors.red),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _processing = false);
     }
-    final dir = await getTemporaryDirectory();
-    final file =
-        File('${dir.path}/RPAM_${_filterType}_${_selectedDept}_Report.csv');
-    await file.writeAsString(buffer.toString());
-    await Share.shareXFiles(
-      [XFile(file.path)],
-      text: 'RPAM Expenses Manager - CSV Report',
-    );
+  }
+
+  Future<void> _downloadReport(List<ExpenseRecord> data) async {
+    setState(() => _processing = true);
+    try {
+      final bytes = await _buildBytes(_selectedFormat, data);
+      final file = await ReportExportService.saveFile(
+        bytes: bytes,
+        fileName: _fileNameFor(_selectedFormat),
+      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Downloaded: ${file.path}'),
+            backgroundColor: Colors.green,
+            action: SnackBarAction(
+              label: 'VIEW',
+              textColor: Colors.white,
+              onPressed: () => OpenFilex.open(file.path),
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+              content: Text('Download error: $e'), backgroundColor: Colors.red),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _processing = false);
+    }
+  }
+
+  Future<void> _shareReport(List<ExpenseRecord> data) async {
+    setState(() => _processing = true);
+    try {
+      final bytes = await _buildBytes(_selectedFormat, data);
+      final file = await ReportExportService.saveFile(
+        bytes: bytes,
+        fileName: _fileNameFor(_selectedFormat),
+      );
+      await Share.shareXFiles(
+        [XFile(file.path)],
+        text: '${_reportTitle()} (${_selectedFormat.name.toUpperCase()})',
+      );
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+              content: Text('Share error: $e'), backgroundColor: Colors.red),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _processing = false);
+    }
+  }
+
+  Future<void> _viewReport(List<ExpenseRecord> data) async {
+    if (_selectedFormat == ReportFormat.pdf) {
+      _openPreview(data, format: ReportFormat.pdf);
+      return;
+    }
+    setState(() => _processing = true);
+    try {
+      final bytes = await _buildBytes(_selectedFormat, data);
+      final file = await ReportExportService.saveFile(
+        bytes: bytes,
+        fileName: _fileNameFor(_selectedFormat),
+      );
+      final res = await OpenFilex.open(file.path);
+      if (res.type != ResultType.done && mounted) {
+        _openPreview(data, format: _selectedFormat);
+      }
+    } catch (_) {
+      if (mounted) _openPreview(data, format: _selectedFormat);
+    } finally {
+      if (mounted) setState(() => _processing = false);
+    }
   }
 
   @override
@@ -2969,92 +5281,158 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
             filteredDocs.map((e) => e.data() as ExpenseRecord).toList();
         double totalClaimed = 0;
         double totalPaid = 0;
-        for (var d in filteredData) {
+        for (final d in filteredData) {
           totalClaimed += ((d['amount'] ?? 0) as num).toDouble();
           totalPaid += ((d['paidAmount'] ?? 0) as num).toDouble();
         }
+        final totalPending =
+            (totalClaimed - totalPaid).clamp(0.0, double.infinity);
 
         return Padding(
-          padding: const EdgeInsets.all(14),
+          padding: const EdgeInsets.all(12),
           child: Column(
             children: [
-              Row(
-                children: [
-                  Expanded(
-                    child: DropdownButtonFormField<String>(
-                      value: _filterType,
-                      decoration: const InputDecoration(
-                        labelText: 'Report Type',
-                        border: OutlineInputBorder(),
-                      ),
-                      items: const [
-                        DropdownMenuItem(
-                            value: 'Daily', child: Text('Daily (Today)')),
-                        DropdownMenuItem(
-                            value: 'Weekly', child: Text('Weekly (7 Days)')),
-                        DropdownMenuItem(
-                            value: 'Monthly', child: Text('Monthly')),
-                        DropdownMenuItem(value: 'All', child: Text('All Time')),
-                      ],
-                      onChanged: (v) =>
-                          setState(() => _filterType = v ?? 'Daily'),
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: StreamBuilder<QuerySnapshot>(
-                      stream: FirebaseFirestore.instance
-                          .collection('departments')
-                          .orderBy('name')
-                          .snapshots(),
-                      builder: (context, snap) {
-                        final List<String> depts = <String>[
-                          'All',
-                          ...(snap.data?.docs
-                                  .map((d) => d['name'].toString())
-                                  .toList() ??
-                              <String>[]),
-                        ];
-                        return DropdownButtonFormField<String>(
-                          value: depts.contains(_selectedDept)
-                              ? _selectedDept
-                              : 'All',
-                          decoration: const InputDecoration(
-                            labelText: 'Department',
-                            border: OutlineInputBorder(),
-                          ),
-                          items: depts
-                              .map((d) => DropdownMenuItem<String>(
-                                  value: d, child: Text(d)))
-                              .toList(),
-                          onChanged: (v) =>
-                              setState(() => _selectedDept = v ?? 'All'),
-                        );
-                      },
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 10),
               Card(
-                color: Colors.green.shade50,
-                child: ListTile(
-                  title: Text(
-                    'Preview: $_filterType ($_selectedDept) — ${filteredData.length} Entries',
-                    style: const TextStyle(
-                        fontWeight: FontWeight.bold, fontSize: 13),
-                  ),
-                  subtitle: Text(
-                    'Claimed: Rs.${totalClaimed.toStringAsFixed(0)} | Paid: Rs.${totalPaid.toStringAsFixed(0)}',
+                elevation: 1,
+                child: Padding(
+                  padding: const EdgeInsets.all(10),
+                  child: Column(
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: DropdownButtonFormField<String>(
+                              value: _filterType,
+                              isDense: true,
+                              decoration: const InputDecoration(
+                                labelText: 'Report Period',
+                                border: OutlineInputBorder(),
+                              ),
+                              items: const [
+                                DropdownMenuItem(
+                                    value: 'Daily',
+                                    child: Text('Daily (Today)')),
+                                DropdownMenuItem(
+                                    value: 'Weekly',
+                                    child: Text('Weekly (7 Days)')),
+                                DropdownMenuItem(
+                                    value: 'Monthly',
+                                    child: Text('Monthly (This Month)')),
+                                DropdownMenuItem(
+                                    value: 'Yearly',
+                                    child: Text('Yearly (This Year)')),
+                                DropdownMenuItem(
+                                    value: 'All', child: Text('All Time')),
+                              ],
+                              onChanged: (v) =>
+                                  setState(() => _filterType = v ?? 'Monthly'),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: StreamBuilder<QuerySnapshot>(
+                              stream: FirebaseFirestore.instance
+                                  .collection('departments')
+                                  .orderBy('name')
+                                  .snapshots(),
+                              builder: (context, snap) {
+                                final List<String> depts = <String>[
+                                  'All',
+                                  ...(snap.data?.docs
+                                          .map((d) => d['name'].toString())
+                                          .toList() ??
+                                      <String>[]),
+                                ];
+                                return DropdownButtonFormField<String>(
+                                  value: depts.contains(_selectedDept)
+                                      ? _selectedDept
+                                      : 'All',
+                                  isDense: true,
+                                  decoration: const InputDecoration(
+                                    labelText: 'Department',
+                                    border: OutlineInputBorder(),
+                                  ),
+                                  items: depts
+                                      .map((d) => DropdownMenuItem<String>(
+                                          value: d,
+                                          child: Text(d,
+                                              overflow: TextOverflow.ellipsis)))
+                                      .toList(),
+                                  onChanged: (v) => setState(
+                                      () => _selectedDept = v ?? 'All'),
+                                );
+                              },
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      StreamBuilder<QuerySnapshot>(
+                        stream: FirebaseFirestore.instance
+                            .collection('categories')
+                            .orderBy('name')
+                            .snapshots(),
+                        builder: (context, catSnap) {
+                          final List<String> cats = <String>[
+                            'All',
+                            ...mergeCategories(catSnap.data),
+                          ];
+                          return DropdownButtonFormField<String>(
+                            value: cats.contains(_selectedCategory)
+                                ? _selectedCategory
+                                : 'All',
+                            isDense: true,
+                            decoration: const InputDecoration(
+                              labelText: 'Category',
+                              prefixIcon: Icon(Icons.category_outlined,
+                                  size: 18),
+                              border: OutlineInputBorder(),
+                            ),
+                            items: cats
+                                .map((c) => DropdownMenuItem<String>(
+                                    value: c, child: Text(c)))
+                                .toList(),
+                            onChanged: (v) => setState(
+                                () => _selectedCategory = v ?? 'All'),
+                          );
+                        },
+                      ),
+                    ],
                   ),
                 ),
               ),
+              const SizedBox(height: 8),
+              Card(
+                color: const Color(0xFFE8F5E9),
+                elevation: 0,
+                child: ListTile(
+                  dense: true,
+                  title: Text(
+                    '$_filterType • $_selectedDept • $_selectedCategory (${filteredData.length} Entries)',
+                    style: const TextStyle(
+                        fontWeight: FontWeight.bold, fontSize: 12.5),
+                  ),
+                  subtitle: Text(
+                    'Claimed: Rs.${totalClaimed.toStringAsFixed(0)}  |  Paid: Rs.${totalPaid.toStringAsFixed(0)}  |  Pending: Rs.${totalPending.toStringAsFixed(0)}',
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  trailing: IconButton(
+                    icon: const Icon(Icons.print, color: Color(0xFF1B5E20)),
+                    tooltip: 'Direct Print Report',
+                    onPressed: (filteredData.isEmpty || _processing)
+                        ? null
+                        : () => _directPrint(filteredData),
+                  ),
+                ),
+              ),
+              if (_processing) const LinearProgressIndicator(),
               Expanded(
                 child: !expSnap.hasData
                     ? const Center(child: CircularProgressIndicator())
                     : filteredData.isEmpty
                         ? const Center(
-                            child: Text('Is filter mein koi record nahi hai.'),
+                            child: Text(
+                                'No expense records found for the selected filters.'),
                           )
                         : ListView.builder(
                             itemCount: filteredDocs.length,
@@ -3064,89 +5442,157 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
                               final ts = d['createdAt'] as Timestamp?;
                               final receiptUrl =
                                   (d['receiptUrl'] ?? '').toString().trim();
-                              return ListTile(
-                                dense: true,
-                                title: Text(
-                                    '${d['title']} (${d['department']}) - Rs.${d['amount']}'),
-                                subtitle: Text(
-                                    '${d['userName']} | ${formatDateTime(ts)} | ${d['status']}'),
-                                trailing: receiptUrl.isNotEmpty
-                                    ? Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          IconButton(
-                                            icon: const Icon(Icons.receipt,
-                                                size: 20),
-                                            tooltip: 'View Receipt',
-                                            onPressed: () => showReceiptDialog(
-                                              context,
-                                              receiptUrl,
-                                              (d['title'] ?? '').toString(),
-                                              expenseRef: doc.reference,
-                                              canDelete: widget.isAdmin,
-                                            ),
-                                          ),
-                                          if (widget.isAdmin)
+                              return Card(
+                                margin: const EdgeInsets.symmetric(vertical: 3),
+                                child: ListTile(
+                                  dense: true,
+                                  title: Text(
+                                    '${d['title']} (${d['department']}) - Rs.${d['amount']}',
+                                    style: const TextStyle(
+                                        fontWeight: FontWeight.w600),
+                                  ),
+                                  subtitle: Text(
+                                    '${d['userName']} • ${d['category'] ?? ''} • ${formatDateTime(ts)} • ${_formatStatusText((d['status'] ?? '').toString())}',
+                                    style: const TextStyle(fontSize: 11.5),
+                                  ),
+                                  trailing: receiptUrl.isNotEmpty
+                                      ? Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
                                             IconButton(
-                                              icon: const Icon(
-                                                  Icons.delete_outline,
-                                                  size: 20,
-                                                  color: Colors.red),
-                                              tooltip: 'Delete Receipt',
+                                              icon: const Icon(Icons.receipt,
+                                                  size: 20),
+                                              tooltip: 'View Receipt',
                                               onPressed: () =>
-                                                  confirmAndDeleteReceipt(
+                                                  showReceiptDialog(
                                                 context,
-                                                doc.reference,
+                                                receiptUrl,
                                                 (d['title'] ?? '').toString(),
+                                                expenseRef: doc.reference,
+                                                canDelete: widget.isAdmin,
                                               ),
                                             ),
-                                        ],
-                                      )
-                                    : const Tooltip(
-                                        message: 'Receipt Deleted',
-                                        child: Icon(
-                                          Icons.no_photography_outlined,
-                                          size: 18,
-                                          color: Colors.grey,
+                                            if (widget.isAdmin)
+                                              IconButton(
+                                                icon: const Icon(
+                                                    Icons.delete_outline,
+                                                    size: 20,
+                                                    color: Colors.red),
+                                                tooltip: 'Delete Receipt',
+                                                onPressed: () =>
+                                                    confirmAndDeleteReceipt(
+                                                  context,
+                                                  doc.reference,
+                                                  (d['title'] ?? '').toString(),
+                                                ),
+                                              ),
+                                          ],
+                                        )
+                                      : const Tooltip(
+                                          message: 'Receipt Deleted',
+                                          child: Icon(
+                                            Icons.no_photography_outlined,
+                                            size: 18,
+                                            color: Colors.grey,
+                                          ),
                                         ),
-                                      ),
+                                ),
                               );
                             },
                           ),
               ),
-              const Divider(),
-              Row(
-                children: [
-                  Expanded(
-                    child: ElevatedButton.icon(
-                      onPressed: filteredData.isEmpty
-                          ? null
-                          : () => _exportPdf(filteredData),
-                      icon: const Icon(Icons.picture_as_pdf, size: 18),
-                      label: const Text('PDF'),
-                    ),
+              const SizedBox(height: 6),
+              Card(
+                elevation: 2,
+                child: Padding(
+                  padding: const EdgeInsets.all(10),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      SegmentedButton<ReportFormat>(
+                        showSelectedIcon: false,
+                        segments: const [
+                          ButtonSegment(
+                            value: ReportFormat.pdf,
+                            label: Text('PDF'),
+                            icon: Icon(Icons.picture_as_pdf, size: 16),
+                          ),
+                          ButtonSegment(
+                            value: ReportFormat.excel,
+                            label: Text('Excel'),
+                            icon: Icon(Icons.table_chart, size: 16),
+                          ),
+                          ButtonSegment(
+                            value: ReportFormat.word,
+                            label: Text('Word'),
+                            icon: Icon(Icons.description, size: 16),
+                          ),
+                        ],
+                        selected: {_selectedFormat},
+                        onSelectionChanged: (s) =>
+                            setState(() => _selectedFormat = s.first),
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: FilledButton.icon(
+                              onPressed: (filteredData.isEmpty || _processing)
+                                  ? null
+                                  : () => _openPreview(filteredData),
+                              icon: const Icon(Icons.preview, size: 17),
+                              label: const Text('Preview'),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: FilledButton.tonalIcon(
+                              onPressed: (filteredData.isEmpty || _processing)
+                                  ? null
+                                  : () => _directPrint(filteredData),
+                              icon: const Icon(Icons.print, size: 17),
+                              label: const Text('Print'),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: OutlinedButton.icon(
+                              onPressed: (filteredData.isEmpty || _processing)
+                                  ? null
+                                  : () => _downloadReport(filteredData),
+                              icon: const Icon(Icons.download, size: 16),
+                              label: const Text('Download'),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: OutlinedButton.icon(
+                              onPressed: (filteredData.isEmpty || _processing)
+                                  ? null
+                                  : () => _shareReport(filteredData),
+                              icon: const Icon(Icons.share, size: 16),
+                              label: const Text('Share'),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: OutlinedButton.icon(
+                              onPressed: (filteredData.isEmpty || _processing)
+                                  ? null
+                                  : () => _viewReport(filteredData),
+                              icon: const Icon(Icons.visibility, size: 16),
+                              label: const Text('View'),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
                   ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: ElevatedButton.icon(
-                      onPressed: filteredData.isEmpty
-                          ? null
-                          : () => _exportExcel(filteredData),
-                      icon: const Icon(Icons.table_chart, size: 18),
-                      label: const Text('Excel'),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: OutlinedButton.icon(
-                      onPressed: filteredData.isEmpty
-                          ? null
-                          : () => _exportCsv(filteredData),
-                      icon: const Icon(Icons.text_snippet, size: 18),
-                      label: const Text('CSV'),
-                    ),
-                  ),
-                ],
+                ),
               ),
             ],
           ),
@@ -3314,7 +5760,7 @@ class _AccountantDashboardAndBillsTabState
           mainAxisSize: MainAxisSize.min,
           children: [
             const Text(
-              'Ye bill Admin ke paas wapas correction ke liye jayega:',
+              'This bill will be sent back to Admin for correction:',
               style: TextStyle(fontSize: 12, color: Colors.black54),
             ),
             const SizedBox(height: 10),
@@ -3322,7 +5768,7 @@ class _AccountantDashboardAndBillsTabState
               controller: reasonCtrl,
               maxLines: 2,
               decoration: const InputDecoration(
-                labelText: 'Reason of Reject (Zaroori)',
+                labelText: 'Rejection Reason (Required)',
                 hintText: 'e.g., Bill unclear, GST missing, Amount mismatch',
                 border: OutlineInputBorder(),
               ),
@@ -3340,7 +5786,7 @@ class _AccountantDashboardAndBillsTabState
                 ScaffoldMessenger.of(context).showSnackBar(
                   const SnackBar(
                       content:
-                          Text('Reject karne ka reason likhna zaroori hai')),
+                          Text('Please enter a reason for rejection.')),
                 );
                 return;
               }
@@ -3477,7 +5923,7 @@ class _AccountantDashboardAndBillsTabState
                 const Padding(
                   padding: EdgeInsets.all(20),
                   child:
-                      Center(child: Text('Is filter mein koi bill nahi hai.')),
+                      Center(child: Text('No bills found for this filter.')),
                 )
               else
                 ListView.builder(
