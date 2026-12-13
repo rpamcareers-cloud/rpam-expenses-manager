@@ -796,16 +796,27 @@ class _AuthGateState extends State<AuthGate> {
             .timeout(const Duration(seconds: 5));
         if (res.statusCode == 200) {
           final map = json.decode(res.body) as ExpenseRecord;
-          final tag = (map['tag_name'] ?? '').toString();
-          final parts = tag.split('.');
-          if (parts.isNotEmpty) {
-            latestBuild = int.tryParse(parts.last) ?? currentAppBuild;
+          final tag = (map['tag_name'] ?? '').toString().trim();
+          final buildMatch = RegExp(r'(\d+)$').firstMatch(tag);
+          if (buildMatch != null) {
+            latestBuild =
+                int.tryParse(buildMatch.group(1) ?? '') ?? currentAppBuild;
           }
           final assets = (map['assets'] as List<dynamic>?) ?? <dynamic>[];
           if (assets.isNotEmpty) {
-            final firstAsset = assets.first as ExpenseRecord;
+            ExpenseRecord selectedAsset = assets.first as ExpenseRecord;
+            for (final raw in assets) {
+              final asset = raw as ExpenseRecord;
+              if ((asset['name'] ?? '')
+                  .toString()
+                  .toLowerCase()
+                  .endsWith('.apk')) {
+                selectedAsset = asset;
+                break;
+              }
+            }
             downloadUrl =
-                (firstAsset['browser_download_url'] ?? '').toString();
+                (selectedAsset['browser_download_url'] ?? '').toString();
           }
         }
       }

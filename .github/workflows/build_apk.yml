@@ -58,6 +58,41 @@ jobs:
             exit 1
           fi
 
+      - name: Setup Persistent Release Signing
+        working-directory: temp_app
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_PASSWORD" ] || [ -z "$KEY_ALIAS" ]; then
+            echo "ERROR: Release signing secrets are missing!"
+            echo "To allow in-place APK updates without uninstalling, configure these GitHub Repository Secrets:"
+            echo "  - KEYSTORE_BASE64"
+            echo "  - KEYSTORE_PASSWORD"
+            echo "  - KEY_PASSWORD"
+            echo "  - KEY_ALIAS"
+            echo "See SIGNING_SETUP.md for the one-time setup steps."
+            exit 1
+          fi
+
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > android/app/upload-keystore.jks
+
+          # Verify keystore & alias before building
+          keytool -list -keystore android/app/upload-keystore.jks -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" > /dev/null
+
+          python3 -c '
+          import os
+          def esc(val):
+              return val.replace("\\", "\\\\").replace("\n", "\\n")
+          with open("android/key.properties", "w") as f:
+              f.write("storePassword=" + esc(os.environ["KEYSTORE_PASSWORD"]) + "\n")
+              f.write("keyPassword=" + esc(os.environ["KEY_PASSWORD"]) + "\n")
+              f.write("keyAlias=" + esc(os.environ["KEY_ALIAS"]) + "\n")
+              f.write("storeFile=upload-keystore.jks\n")
+          '
+
       - name: Configure Dependencies, App Icon and Gradle
         working-directory: temp_app
         run: |
@@ -134,6 +169,7 @@ jobs:
 
           python3 -c '
           import os, re
+
           if os.path.exists("android/settings.gradle"):
               s = open("android/settings.gradle").read()
               if "google-services" not in s:
@@ -148,14 +184,67 @@ jobs:
           if os.path.exists("android/app/build.gradle"):
               b = open("android/app/build.gradle").read()
               if "google-services" not in b:
-                  b = b.replace("plugins {", "plugins {\n    id \"com.google.gms.google-services\"")
+                  b = b.replace("plugins {", "plugins {\n    id \"com.google.gms.google-services\"", 1)
               b = re.sub(r"minSdk\s*=\s*flutter\.minSdkVersion", "minSdk = 23", b)
+
+              if "keystoreProperties" not in b:
+                  props_loader = (
+                      "def keystoreProperties = new java.util.Properties()\n"
+                      "def keystorePropertiesFile = rootProject.file(\"key.properties\")\n"
+                      "if (keystorePropertiesFile.exists()) {\n"
+                      "    keystorePropertiesFile.withInputStream { keystoreProperties.load(it) }\n"
+                      "}\n\n"
+                  )
+                  b = b.replace("android {", props_loader + "android {", 1)
+
+              if "signingConfigs {" not in b:
+                  signing_block = (
+                      "    signingConfigs {\n"
+                      "        release {\n"
+                      "            keyAlias keystoreProperties[\"keyAlias\"]\n"
+                      "            keyPassword keystoreProperties[\"keyPassword\"]\n"
+                      "            storeFile keystoreProperties[\"storeFile\"] ? file(keystoreProperties[\"storeFile\"]) : null\n"
+                      "            storePassword keystoreProperties[\"storePassword\"]\n"
+                      "        }\n"
+                      "    }\n\n"
+                  )
+                  b = b.replace("buildTypes {", signing_block + "    buildTypes {", 1)
+
+              b = re.sub(r"signingConfig\s*=?\s*signingConfigs\.debug", "signingConfig = signingConfigs.release", b)
+              assert "signingConfigs.release" in b, "Failed to configure release signing in build.gradle"
               open("android/app/build.gradle", "w").write(b)
+
           elif os.path.exists("android/app/build.gradle.kts"):
               b = open("android/app/build.gradle.kts").read()
               if "google-services" not in b:
-                  b = b.replace("plugins {", "plugins {\n    id(\"com.google.gms.google-services\")")
+                  b = b.replace("plugins {", "plugins {\n    id(\"com.google.gms.google-services\")", 1)
               b = re.sub(r"minSdk\s*=\s*flutter\.minSdkVersion", "minSdk = 23", b)
+
+              if "keystoreProperties" not in b:
+                  props_loader = (
+                      "val keystoreProperties = java.util.Properties()\n"
+                      "val keystorePropertiesFile = rootProject.file(\"key.properties\")\n"
+                      "if (keystorePropertiesFile.exists()) {\n"
+                      "    java.io.FileInputStream(keystorePropertiesFile).use { keystoreProperties.load(it) }\n"
+                      "}\n\n"
+                  )
+                  b = b.replace("android {", props_loader + "android {", 1)
+
+              if "signingConfigs {" not in b:
+                  signing_block = (
+                      "    signingConfigs {\n"
+                      "        create(\"release\") {\n"
+                      "            keyAlias = keystoreProperties.getProperty(\"keyAlias\")\n"
+                      "            keyPassword = keystoreProperties.getProperty(\"keyPassword\")\n"
+                      "            storeFile = keystoreProperties.getProperty(\"storeFile\")?.let { file(it) }\n"
+                      "            storePassword = keystoreProperties.getProperty(\"storePassword\")\n"
+                      "        }\n"
+                      "    }\n\n"
+                  )
+                  b = b.replace("buildTypes {", signing_block + "    buildTypes {", 1)
+
+              b = b.replace("signingConfigs.getByName(\"debug\")", "signingConfigs.getByName(\"release\")")
+              assert "signingConfigs.getByName(\"release\")" in b, "Failed to configure release signing in build.gradle.kts"
               open("android/app/build.gradle.kts", "w").write(b)
           '
 
@@ -165,8 +254,21 @@ jobs:
           flutter pub get
           dart run flutter_launcher_icons
           flutter analyze --no-fatal-infos
-          flutter build appbundle --release
-          flutter build apk --release
+          flutter build appbundle --release --build-name=1.0.${{ github.run_number }} --build-number=${{ github.run_number }}
+          flutter build apk --release --build-name=1.0.${{ github.run_number }} --build-number=${{ github.run_number }}
+
+          echo "=== Verifying Release APK Signature ==="
+          APKSIGNER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$APKSIGNER" ]; then
+            CERT_INFO=$("$APKSIGNER" verify --print-certs build/app/outputs/flutter-apk/app-release.apk)
+          else
+            CERT_INFO=$(keytool -printcert -jarfile build/app/outputs/flutter-apk/app-release.apk)
+          fi
+          echo "$CERT_INFO"
+          if echo "$CERT_INFO" | grep -qi "CN=Android Debug"; then
+            echo "ERROR: APK is still signed with ephemeral Android Debug key!"
+            exit 1
+          fi
 
       - name: Publish Direct APK Release
         uses: softprops/action-gh-release@v2
