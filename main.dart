@@ -16,11 +16,16 @@ import 'package:path_provider/path_provider.dart';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:share_plus/share_plus.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 typedef ExpenseRecord = Map<String, dynamic>;
 
 const String cloudinaryCloudName = "gkzl6iaj";
 const String cloudinaryUploadPreset = "lj2fcpqk";
+
+const int currentAppBuild = 1;
+const String githubLatestReleaseUrl =
+    "https://api.github.com/repos/APKA_GITHUB_REPO_PATH/releases/latest";
 
 const List<String> expenseCategories = <String>[
   'Lab & Chemicals',
@@ -134,7 +139,10 @@ IconData getDepartmentIcon(String deptName) {
   if (d.contains('pharmacy') || d.contains('bhaishajya')) {
     return Icons.local_pharmacy_rounded;
   }
-  if (d.contains('hospital') || d.contains('opd') || d.contains('ipd') || d.contains('rugnalaya')) {
+  if (d.contains('hospital') ||
+      d.contains('opd') ||
+      d.contains('ipd') ||
+      d.contains('rugnalaya')) {
     return Icons.local_hospital_rounded;
   }
   if (d.contains('kaya') || d.contains('chikitsa') || d.contains('rog')) {
@@ -441,7 +449,7 @@ void showReceiptDialog(BuildContext context, String imageUrl, String title) {
   );
 }
 
-// ==================== GRAPHICAL BAR & DONUT SUMMARY WIDGETS ====================
+// ==================== GRAPHICAL BAR & STAT WIDGETS ====================
 class GraphicalBreakdownCard extends StatelessWidget {
   final String heading;
   final Map<String, double> values;
@@ -494,8 +502,9 @@ class GraphicalBreakdownCard extends StatelessWidget {
               final e = entries[i];
               final ratio =
                   maxVal > 0 ? (e.value / maxVal).clamp(0.0, 1.0) : 0.0;
-              final pct =
-                  totalVal > 0 ? ((e.value / totalVal) * 100).toStringAsFixed(0) : '0';
+              final pct = totalVal > 0
+                  ? ((e.value / totalVal) * 100).toStringAsFixed(0)
+                  : '0';
               final barColor = palette[i % palette.length];
               return Padding(
                 padding: const EdgeInsets.only(bottom: 10),
@@ -604,9 +613,92 @@ class GradientStatCard extends StatelessWidget {
   }
 }
 
-// ==================== AUTH GATE ====================
-class AuthGate extends StatelessWidget {
+// ==================== AUTH GATE WITH AUTO-UPDATE CHECK ====================
+class AuthGate extends StatefulWidget {
   const AuthGate({super.key});
+
+  @override
+  State<AuthGate> createState() => _AuthGateState();
+}
+
+class _AuthGateState extends State<AuthGate> {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _checkForAppUpdate());
+  }
+
+  Future<void> _checkForAppUpdate() async {
+    try {
+      int latestBuild = currentAppBuild;
+      String downloadUrl = '';
+      String releaseNotes =
+          'RPAM Expenses Manager ka naya version aur improvements available hain.';
+
+      final cfgDoc = await FirebaseFirestore.instance
+          .collection('app_config')
+          .doc('version')
+          .get();
+      if (cfgDoc.exists && cfgDoc.data() != null) {
+        final data = cfgDoc.data()!;
+        latestBuild =
+            ((data['latest_build'] ?? currentAppBuild) as num).toInt();
+        downloadUrl = (data['apk_url'] ?? '').toString();
+        releaseNotes = (data['notes'] ?? releaseNotes).toString();
+      } else {
+        final res = await http
+            .get(Uri.parse(githubLatestReleaseUrl))
+            .timeout(const Duration(seconds: 5));
+        if (res.statusCode == 200) {
+          final map = json.decode(res.body) as ExpenseRecord;
+          final tag = (map['tag_name'] ?? '').toString();
+          final parts = tag.split('.');
+          if (parts.isNotEmpty) {
+            latestBuild = int.tryParse(parts.last) ?? currentAppBuild;
+          }
+          final assets = (map['assets'] as List<dynamic>?) ?? <dynamic>[];
+          if (assets.isNotEmpty) {
+            final firstAsset = assets.first as ExpenseRecord;
+            downloadUrl =
+                (firstAsset['browser_download_url'] ?? '').toString();
+          }
+        }
+      }
+
+      if (latestBuild > currentAppBuild && downloadUrl.isNotEmpty && mounted) {
+        showDialog(
+          context: context,
+          barrierDismissible: false,
+          builder: (ctx) => AlertDialog(
+            title: const Row(
+              children: [
+                Icon(Icons.system_update, color: Color(0xFF1B5E20)),
+                SizedBox(width: 8),
+                Text('App Update Available'),
+              ],
+            ),
+            content: Text(
+              'New Version (Build #$latestBuild) ready hai.\n\n$releaseNotes',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Later'),
+              ),
+              ElevatedButton.icon(
+                icon: const Icon(Icons.download),
+                label: const Text('Update Now'),
+                onPressed: () async {
+                  final uri = Uri.parse(downloadUrl);
+                  await launchUrl(uri, mode: LaunchMode.externalApplication);
+                },
+              ),
+            ],
+          ),
+        );
+      }
+    } catch (_) {}
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -747,6 +839,11 @@ class _LoginScreenState extends State<LoginScreen> {
                       : const Text('Login'),
                 ),
               ),
+              const SizedBox(height: 12),
+              const Text(
+                'Build v1.0.$currentAppBuild',
+                style: TextStyle(fontSize: 11, color: Colors.black38),
+              ),
             ],
           ),
         ),
@@ -882,7 +979,14 @@ class _PersonalExpenseSectionState extends State<PersonalExpenseSection> {
         build: (context) => [
           header,
           pw.TableHelper.fromTextArray(
-            headers: ['Date & Time', 'Category', 'Title', 'Claimed', 'Paid', 'Status'],
+            headers: [
+              'Date & Time',
+              'Category',
+              'Title',
+              'Claimed',
+              'Paid',
+              'Status'
+            ],
             data: docs.map((doc) {
               final d = doc.data() as ExpenseRecord;
               final ts = d['createdAt'] as Timestamp?;
@@ -989,7 +1093,8 @@ class _PersonalExpenseSectionState extends State<PersonalExpenseSection> {
                 child: ListTile(
                   leading: CircleAvatar(
                     backgroundColor: deptColor,
-                    child: Icon(getDepartmentIcon(deptName), color: Colors.white),
+                    child:
+                        Icon(getDepartmentIcon(deptName), color: Colors.white),
                   ),
                   title: Text(
                     (widget.userData['name'] ?? '').toString(),
@@ -1259,8 +1364,7 @@ class EmployeeHomeScreen extends StatelessWidget {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title:
-            Text('${userData['department']} - ${userData['name']}'),
+        title: Text('${userData['department']} - ${userData['name']}'),
         actions: [
           IconButton(
             icon: const Icon(Icons.logout),
@@ -1339,7 +1443,8 @@ class _AdminApprovalsAndDashboardTabState
 
   void _showAdminCorrectionDialog(BuildContext context, DocumentSnapshot doc) {
     final d = doc.data() as ExpenseRecord;
-    final titleCtrl = TextEditingController(text: (d['title'] ?? '').toString());
+    final titleCtrl =
+        TextEditingController(text: (d['title'] ?? '').toString());
     final amtCtrl = TextEditingController(text: (d['amount'] ?? 0).toString());
     final noteCtrl =
         TextEditingController(text: (d['description'] ?? '').toString());
@@ -1365,7 +1470,8 @@ class _AdminApprovalsAndDashboardTabState
               TextField(
                 controller: amtCtrl,
                 keyboardType: TextInputType.number,
-                decoration: const InputDecoration(labelText: 'Corrected Amount (Rs)'),
+                decoration:
+                    const InputDecoration(labelText: 'Corrected Amount (Rs)'),
               ),
               const SizedBox(height: 8),
               TextField(
@@ -1904,7 +2010,7 @@ class _AdminDepartmentWiseViewTabState
   }
 }
 
-// ---------- TAB 3: DYNAMIC BAMS DEPARTMENTS TAB (AUTO-ICON PREVIEW) ----------
+// ---------- TAB 3: DYNAMIC BAMS DEPARTMENTS TAB ----------
 class AdminDepartmentsTab extends StatefulWidget {
   const AdminDepartmentsTab({super.key});
 
@@ -2081,7 +2187,13 @@ class _AdminUsersTabState extends State<AdminUsersTab> {
         build: (context) => [
           header,
           pw.TableHelper.fromTextArray(
-            headers: ['User Name', 'Dept / Role', 'Login Time', 'Device', 'IP Address'],
+            headers: [
+              'User Name',
+              'Dept / Role',
+              'Login Time',
+              'Device',
+              'IP Address'
+            ],
             data: logs.map((doc) {
               final d = doc.data() as ExpenseRecord;
               final ts = d['loginAt'] as Timestamp?;
@@ -2580,7 +2692,7 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
   }
 }
 
-// ==================== ACCOUNTANT SCREEN (4 TABS: GRAPHICAL DASHBOARD, DEPT VIEW, MY EXPENSE, REPORTS) ====================
+// ==================== ACCOUNTANT SCREEN (4 TABS) ====================
 class AccountantHomeScreen extends StatefulWidget {
   final ExpenseRecord userData;
   const AccountantHomeScreen({super.key, required this.userData});
@@ -2741,7 +2853,8 @@ class _AccountantDashboardAndBillsTabState
               if (reasonCtrl.text.trim().isEmpty) {
                 ScaffoldMessenger.of(context).showSnackBar(
                   const SnackBar(
-                      content: Text('Reject karne ka reason likhna zaroori hai')),
+                      content:
+                          Text('Reject karne ka reason likhna zaroori hai')),
                 );
                 return;
               }
@@ -2877,7 +2990,8 @@ class _AccountantDashboardAndBillsTabState
               if (visibleDocs.isEmpty)
                 const Padding(
                   padding: EdgeInsets.all(20),
-                  child: Center(child: Text('Is filter mein koi bill nahi hai.')),
+                  child:
+                      Center(child: Text('Is filter mein koi bill nahi hai.')),
                 )
               else
                 ListView.builder(
@@ -2919,7 +3033,8 @@ class _AccountantDashboardAndBillsTabState
                               ],
                             ),
                             const SizedBox(height: 4),
-                            Text('${d['userName']} ($dept) | ${d['category'] ?? ''}'),
+                            Text(
+                                '${d['userName']} ($dept) | ${d['category'] ?? ''}'),
                             Text(
                               '${formatDateTime(ts)} | Paid: Rs.${d['paidAmount']} (${d['paymentMode']})',
                               style: const TextStyle(
@@ -2957,7 +3072,8 @@ class _AccountantDashboardAndBillsTabState
                                     style: OutlinedButton.styleFrom(
                                         foregroundColor: Colors.red),
                                     onPressed: () =>
-                                        _showAccountantRejectDialog(context, doc),
+                                        _showAccountantRejectDialog(
+                                            context, doc),
                                     icon: const Icon(Icons.close, size: 16),
                                     label: const Text('Reject'),
                                   ),
