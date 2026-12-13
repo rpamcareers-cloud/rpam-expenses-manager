@@ -186,6 +186,8 @@ jobs:
               if "google-services" not in b:
                   b = b.replace("plugins {", "plugins {\n    id \"com.google.gms.google-services\"", 1)
               b = re.sub(r"minSdk\s*=\s*flutter\.minSdkVersion", "minSdk = 23", b)
+              if "resConfigs" not in b:
+                  b = b.replace("minSdk = 23", "minSdk = 23\n        resConfigs \"en\", \"hi\"", 1)
 
               if "keystoreProperties" not in b:
                   props_loader = (
@@ -219,6 +221,8 @@ jobs:
               if "google-services" not in b:
                   b = b.replace("plugins {", "plugins {\n    id(\"com.google.gms.google-services\")", 1)
               b = re.sub(r"minSdk\s*=\s*flutter\.minSdkVersion", "minSdk = 23", b)
+              if "resourceConfigurations" not in b:
+                  b = b.replace("minSdk = 23", "minSdk = 23\n        resourceConfigurations += listOf(\"en\", \"hi\")", 1)
 
               if "keystoreProperties" not in b:
                   props_loader = (
@@ -254,28 +258,58 @@ jobs:
           flutter pub get
           dart run flutter_launcher_icons
           flutter analyze --no-fatal-infos
-          flutter build appbundle --release --build-name=1.0.${{ github.run_number }} --build-number=${{ github.run_number }}
-          flutter build apk --release --build-name=1.0.${{ github.run_number }} --build-number=${{ github.run_number }}
+          mkdir -p build/debug-info
+          flutter build appbundle --release \
+            --obfuscate --split-debug-info=build/debug-info \
+            --build-name=1.0.${{ github.run_number }} \
+            --build-number=${{ github.run_number }}
+          flutter build apk --release --split-per-abi \
+            --obfuscate --split-debug-info=build/debug-info \
+            --build-name=1.0.${{ github.run_number }} \
+            --build-number=${{ github.run_number }}
 
-          echo "=== Verifying Release APK Signature ==="
+          echo "=== Verifying Split Release APK Signatures & Sizes ==="
           APKSIGNER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
-          if [ -n "$APKSIGNER" ]; then
-            CERT_INFO=$("$APKSIGNER" verify --print-certs build/app/outputs/flutter-apk/app-release.apk)
-          else
-            CERT_INFO=$(keytool -printcert -jarfile build/app/outputs/flutter-apk/app-release.apk)
-          fi
+          for APK in \
+            build/app/outputs/flutter-apk/app-arm64-v8a-release.apk \
+            build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk \
+            build/app/outputs/flutter-apk/app-x86_64-release.apk; do
+            ls -lh "$APK"
+            if [ -n "$APKSIGNER" ]; then
+              CERT_INFO=$("$APKSIGNER" verify --print-certs "$APK")
+            else
+              CERT_INFO=$(keytool -printcert -jarfile "$APK")
+            fi
+            if echo "$CERT_INFO" | grep -qi "CN=Android Debug"; then
+              echo "ERROR: $APK is still signed with ephemeral Android Debug key!"
+              exit 1
+            fi
+          done
           echo "$CERT_INFO"
-          if echo "$CERT_INFO" | grep -qi "CN=Android Debug"; then
-            echo "ERROR: APK is still signed with ephemeral Android Debug key!"
-            exit 1
-          fi
+
+          ARM64_MB=$(awk "BEGIN {printf \"%.1f\", $(stat -c%s build/app/outputs/flutter-apk/app-arm64-v8a-release.apk)/1048576}")
+          ARM32_MB=$(awk "BEGIN {printf \"%.1f\", $(stat -c%s build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk)/1048576}")
+          X64_MB=$(awk "BEGIN {printf \"%.1f\", $(stat -c%s build/app/outputs/flutter-apk/app-x86_64-release.apk)/1048576}")
+
+          cat << EOF > release_notes.md
+          ### Compact Per-Device APK Downloads (Build #${{ github.run_number }})
+          The in-app updater automatically downloads only the compact APK for your phone's CPU architecture (~60% smaller than a universal APK):
+
+          - **arm64-v8a** (Most modern Android phones): \`app-arm64-v8a-release.apk\` (${ARM64_MB} MB)
+          - **armeabi-v7a** (Older 32-bit Android phones): \`app-armeabi-v7a-release.apk\` (${ARM32_MB} MB)
+          - **x86_64** (Emulators / Chromebooks): \`app-x86_64-release.apk\` (${X64_MB} MB)
+          EOF
 
       - name: Publish Direct APK Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.0.${{ github.run_number }}
           name: RPAM Expenses Manager v1.0.${{ github.run_number }}
-          files: temp_app/build/app/outputs/flutter-apk/app-release.apk
+          body_path: temp_app/release_notes.md
+          files: |
+            temp_app/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+            temp_app/build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk
+            temp_app/build/app/outputs/flutter-apk/app-x86_64-release.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -285,4 +319,6 @@ jobs:
           name: RPAM-Expenses-Manager-Release
           path: |
             temp_app/build/app/outputs/bundle/release/app-release.aab
-            temp_app/build/app/outputs/flutter-apk/app-release.apk
+            temp_app/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+            temp_app/build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk
+            temp_app/build/app/outputs/flutter-apk/app-x86_64-release.apk

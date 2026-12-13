@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ffi' show Abi;
 import 'dart:io';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:excel/excel.dart' as xl;
@@ -758,6 +759,28 @@ class GradientStatCard extends StatelessWidget {
   }
 }
 
+String getCurrentAndroidAbi() {
+  if (kIsWeb) return '';
+  switch (Abi.current()) {
+    case Abi.androidArm64:
+      return 'arm64-v8a';
+    case Abi.androidArm:
+      return 'armeabi-v7a';
+    case Abi.androidX64:
+      return 'x86_64';
+    case Abi.androidIA32:
+      return 'x86';
+    default:
+      return 'arm64-v8a';
+  }
+}
+
+String formatBytesToMb(int bytes) {
+  if (bytes <= 0) return '';
+  final mb = bytes / (1024 * 1024);
+  return '${mb.toStringAsFixed(1)} MB';
+}
+
 // ==================== AUTH GATE WITH AUTO-UPDATE CHECK ====================
 class AuthGate extends StatefulWidget {
   const AuthGate({super.key});
@@ -777,6 +800,8 @@ class _AuthGateState extends State<AuthGate> {
     try {
       int latestBuild = currentAppBuild;
       String downloadUrl = '';
+      String downloadSizeLabel = '';
+      final deviceAbi = getCurrentAndroidAbi();
       String releaseNotes =
           'RPAM Expenses Manager ka naya version aur improvements available hain.';
 
@@ -788,7 +813,13 @@ class _AuthGateState extends State<AuthGate> {
         final data = cfgDoc.data()!;
         latestBuild =
             ((data['latest_build'] ?? currentAppBuild) as num).toInt();
-        downloadUrl = (data['apk_url'] ?? '').toString();
+        final abiField = deviceAbi == 'armeabi-v7a'
+            ? 'apk_url_armeabi'
+            : deviceAbi == 'x86_64'
+                ? 'apk_url_x86_64'
+                : 'apk_url_arm64';
+        downloadUrl =
+            (data[abiField] ?? data['apk_url'] ?? '').toString().trim();
         releaseNotes = (data['notes'] ?? releaseNotes).toString();
       } else {
         final res = await http
@@ -804,24 +835,34 @@ class _AuthGateState extends State<AuthGate> {
           }
           final assets = (map['assets'] as List<dynamic>?) ?? <dynamic>[];
           if (assets.isNotEmpty) {
-            ExpenseRecord selectedAsset = assets.first as ExpenseRecord;
+            ExpenseRecord? matchedAbiAsset;
+            ExpenseRecord? fallbackApkAsset;
+
             for (final raw in assets) {
               final asset = raw as ExpenseRecord;
-              if ((asset['name'] ?? '')
-                  .toString()
-                  .toLowerCase()
-                  .endsWith('.apk')) {
-                selectedAsset = asset;
+              final name = (asset['name'] ?? '').toString().toLowerCase();
+              if (!name.endsWith('.apk')) continue;
+              fallbackApkAsset ??= asset;
+              if (deviceAbi.isNotEmpty && name.contains(deviceAbi)) {
+                matchedAbiAsset = asset;
                 break;
               }
             }
+
+            final selectedAsset =
+                matchedAbiAsset ?? fallbackApkAsset ?? (assets.first as ExpenseRecord);
             downloadUrl =
                 (selectedAsset['browser_download_url'] ?? '').toString();
+            final assetSize = ((selectedAsset['size'] ?? 0) as num).toInt();
+            downloadSizeLabel = formatBytesToMb(assetSize);
           }
         }
       }
 
       if (latestBuild > currentAppBuild && downloadUrl.isNotEmpty && mounted) {
+        final sizeLine = downloadSizeLabel.isNotEmpty
+            ? '\nCompact Download: $downloadSizeLabel ($deviceAbi)'
+            : '';
         showDialog(
           context: context,
           barrierDismissible: false,
@@ -834,7 +875,7 @@ class _AuthGateState extends State<AuthGate> {
               ],
             ),
             content: Text(
-              'New Version (Build #$latestBuild) ready hai.\n\n$releaseNotes',
+              'New Version (Build #$latestBuild) ready hai.$sizeLine\n\n$releaseNotes',
             ),
             actions: [
               TextButton(
