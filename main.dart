@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -24,21 +25,78 @@ void main() async {
   runApp(const RpamExpenseApp());
 }
 
+// ==================== AUTO-LOGOUT INACTIVITY WRAPPER ====================
+class InactivityWrapper extends StatefulWidget {
+  final Widget child;
+  final Duration timeout;
+  const InactivityWrapper({
+    super.key,
+    required this.child,
+    this.timeout = const Duration(minutes: 10),
+  });
+
+  @override
+  State<InactivityWrapper> createState() => _InactivityWrapperState();
+}
+
+class _InactivityWrapperState extends State<InactivityWrapper> {
+  Timer? _idleTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    _resetTimer();
+  }
+
+  void _resetTimer() {
+    _idleTimer?.cancel();
+    _idleTimer = Timer(widget.timeout, () async {
+      if (FirebaseAuth.instance.currentUser != null) {
+        await FirebaseAuth.instance.signOut();
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _idleTimer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: (_) => _resetTimer(),
+      onPointerMove: (_) => _resetTimer(),
+      child: widget.child,
+    );
+  }
+}
+
 class RpamExpenseApp extends StatelessWidget {
   const RpamExpenseApp({super.key});
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'RPAM Expenses Manager',
-      debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF1B5E20)),
-        useMaterial3: true,
+    return InactivityWrapper(
+      timeout: const Duration(minutes: 10),
+      child: MaterialApp(
+        title: 'RPAM Expenses Manager',
+        debugShowCheckedModeBanner: false,
+        theme: ThemeData(
+          colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF1B5E20)),
+          useMaterial3: true,
+        ),
+        home: const AuthGate(),
       ),
-      home: const AuthGate(),
     );
   }
+}
+
+String formatDateTime(Timestamp? ts) {
+  if (ts == null) return 'Just now';
+  return DateFormat('dd MMM yyyy, hh:mm a').format(ts.toDate());
 }
 
 // ==================== RECEIPT VIEW & DOWNLOAD DIALOG ====================
@@ -111,6 +169,158 @@ void showReceiptDialog(BuildContext context, String imageUrl, String title) {
       ),
     ),
   );
+}
+
+// ==================== GRAPHICAL BAR CHART WIDGET ====================
+class GraphicalBreakdownCard extends StatelessWidget {
+  final String heading;
+  final Map<String, double> values;
+  final List<Color> palette;
+
+  const GraphicalBreakdownCard({
+    super.key,
+    required this.heading,
+    required this.values,
+    required this.palette,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    if (values.isEmpty) return const SizedBox.shrink();
+    final double maxVal =
+        values.values.fold<double>(0, (m, v) => v > m ? v : m);
+    final entries = values.entries.toList();
+
+    return Card(
+      elevation: 2,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.bar_chart_rounded, color: Color(0xFF1B5E20)),
+                const SizedBox(width: 6),
+                Text(
+                  heading,
+                  style: const TextStyle(
+                      fontSize: 15, fontWeight: FontWeight.bold),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            ...List.generate(entries.length, (i) {
+              final e = entries[i];
+              final ratio = maxVal > 0 ? (e.value / maxVal).clamp(0.0, 1.0) : 0.0;
+              final barColor = palette[i % palette.length];
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Expanded(
+                          child: Text(
+                            e.key,
+                            style: const TextStyle(
+                                fontSize: 12, fontWeight: FontWeight.w600),
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        Text(
+                          'Rs.${e.value.toStringAsFixed(0)}',
+                          style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                              color: barColor),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(6),
+                      child: LinearProgressIndicator(
+                        value: ratio,
+                        minHeight: 10,
+                        backgroundColor: barColor.withValues(alpha: 0.15),
+                        valueColor: AlwaysStoppedAnimation<Color>(barColor),
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            }),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ==================== COLORFUL GRADIENT STAT CARD ====================
+class GradientStatCard extends StatelessWidget {
+  final String title;
+  final String value;
+  final IconData icon;
+  final List<Color> colors;
+
+  const GradientStatCard({
+    super.key,
+    required this.title,
+    required this.value,
+    required this.icon,
+    required this.colors,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          colors: colors,
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+        ),
+        borderRadius: BorderRadius.circular(14),
+        boxShadow: [
+          BoxShadow(
+            color: colors.first.withValues(alpha: 0.28),
+            blurRadius: 6,
+            offset: const Offset(0, 3),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(icon, color: Colors.white, size: 22),
+          const SizedBox(height: 8),
+          Text(
+            value,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 16,
+              fontWeight: FontWeight.bold,
+            ),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+          const SizedBox(height: 2),
+          Text(
+            title,
+            style: const TextStyle(color: Colors.white70, fontSize: 11),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 // ==================== AUTH GATE ====================
@@ -347,29 +557,72 @@ class _EmployeeHomeScreenState extends State<EmployeeHomeScreen> {
     }
   }
 
-  Widget _statBox(String label, String value, Color color) {
-    return Expanded(
-      child: Card(
-        color: color.withValues(alpha: 0.1),
-        elevation: 0,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 8),
-          child: Column(
-            children: [
-              Text(
-                value,
-                style: TextStyle(
-                    fontSize: 16, fontWeight: FontWeight.bold, color: color),
-              ),
-              const SizedBox(height: 4),
-              Text(label,
-                  style: const TextStyle(fontSize: 11),
-                  textAlign: TextAlign.center),
-            ],
+  Future<void> _downloadUserPdf(List<QueryDocumentSnapshot> docs) async {
+    final pdf = pw.Document();
+    final userName = (widget.userData['name'] ?? '').toString();
+    final dept = (widget.userData['department'] ?? '').toString();
+
+    pdf.addPage(
+      pw.MultiPage(
+        build: (context) => [
+          pw.Header(
+            level: 0,
+            child: pw.Text('RPAM Expenses Statement - $userName ($dept)'),
           ),
-        ),
+          pw.TableHelper.fromTextArray(
+            headers: ['Date & Time', 'Title', 'Claimed', 'Paid', 'Status'],
+            data: docs.map((doc) {
+              final d = doc.data() as ExpenseRecord;
+              final ts = d['createdAt'] as Timestamp?;
+              return [
+                formatDateTime(ts),
+                (d['title'] ?? '').toString(),
+                'Rs.${d['amount']}',
+                'Rs.${d['paidAmount']}',
+                (d['status'] ?? '').toString(),
+              ];
+            }).toList(),
+          ),
+        ],
       ),
     );
+    final dir = await getTemporaryDirectory();
+    final file = File('${dir.path}/My_RPAM_Expenses_${userName.replaceAll(' ', '_')}.pdf');
+    await file.writeAsBytes(await pdf.save());
+    await Share.shareXFiles([XFile(file.path)], text: 'My RPAM Expense Statement');
+  }
+
+  Future<void> _downloadUserExcel(List<QueryDocumentSnapshot> docs) async {
+    var excel = xl.Excel.createExcel();
+    xl.Sheet sheet = excel['MyExpenses'];
+    sheet.appendRow([
+      xl.TextCellValue('Date & Time'),
+      xl.TextCellValue('Title'),
+      xl.TextCellValue('Description'),
+      xl.TextCellValue('Claimed Amount'),
+      xl.TextCellValue('Paid Amount'),
+      xl.TextCellValue('Status'),
+    ]);
+
+    for (var doc in docs) {
+      final d = doc.data() as ExpenseRecord;
+      final ts = d['createdAt'] as Timestamp?;
+      sheet.appendRow([
+        xl.TextCellValue(formatDateTime(ts)),
+        xl.TextCellValue((d['title'] ?? '').toString()),
+        xl.TextCellValue((d['description'] ?? '').toString()),
+        xl.DoubleCellValue(((d['amount'] ?? 0) as num).toDouble()),
+        xl.DoubleCellValue(((d['paidAmount'] ?? 0) as num).toDouble()),
+        xl.TextCellValue((d['status'] ?? '').toString()),
+      ]);
+    }
+
+    final bytes = excel.encode();
+    if (bytes == null) return;
+    final dir = await getTemporaryDirectory();
+    final file = File('${dir.path}/My_RPAM_Expenses.xlsx');
+    await file.writeAsBytes(bytes);
+    await Share.shareXFiles([XFile(file.path)], text: 'My RPAM Expenses Excel');
   }
 
   @override
@@ -394,15 +647,19 @@ class _EmployeeHomeScreenState extends State<EmployeeHomeScreen> {
           final docs = snap.data?.docs ?? <QueryDocumentSnapshot>[];
           double totalClaimed = 0;
           double totalPaid = 0;
+          double totalPending = 0;
           int pendingCount = 0;
 
           for (var doc in docs) {
             final d = doc.data() as ExpenseRecord;
-            totalClaimed += ((d['amount'] ?? 0) as num).toDouble();
-            totalPaid += ((d['paidAmount'] ?? 0) as num).toDouble();
+            final amt = ((d['amount'] ?? 0) as num).toDouble();
+            final paid = ((d['paidAmount'] ?? 0) as num).toDouble();
+            totalClaimed += amt;
+            totalPaid += paid;
             if (d['status'] == 'pending_admin' ||
                 d['status'] == 'approved_admin') {
               pendingCount++;
+              totalPending += amt;
             }
           }
 
@@ -412,18 +669,52 @@ class _EmployeeHomeScreenState extends State<EmployeeHomeScreen> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 const Text(
-                  'Mera Expense Dashboard',
+                  'Mera Colorful Expense Dashboard',
                   style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
                 ),
-                const SizedBox(height: 8),
+                const SizedBox(height: 10),
                 Row(
                   children: [
-                    _statBox('Total Kharcha',
-                        'Rs.${totalClaimed.toStringAsFixed(0)}', Colors.blue.shade800),
-                    _statBox('Total Paid',
-                        'Rs.${totalPaid.toStringAsFixed(0)}', Colors.green.shade800),
-                    _statBox('Pending Req.', '$pendingCount / ${docs.length}',
-                        Colors.orange.shade800),
+                    Expanded(
+                      child: GradientStatCard(
+                        title: 'Total Kharcha',
+                        value: 'Rs.${totalClaimed.toStringAsFixed(0)}',
+                        icon: Icons.account_balance_wallet,
+                        colors: const [Color(0xFF1565C0), Color(0xFF42A5F5)],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: GradientStatCard(
+                        title: 'Total Paid',
+                        value: 'Rs.${totalPaid.toStringAsFixed(0)}',
+                        icon: Icons.check_circle,
+                        colors: const [Color(0xFF2E7D32), Color(0xFF66BB6A)],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: GradientStatCard(
+                        title: 'Pending ($pendingCount)',
+                        value: 'Rs.${totalPending.toStringAsFixed(0)}',
+                        icon: Icons.hourglass_bottom,
+                        colors: const [Color(0xFFEF6C00), Color(0xFFFFA726)],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                GraphicalBreakdownCard(
+                  heading: 'Mera Expense Status Graph',
+                  values: {
+                    'Total Claimed': totalClaimed,
+                    'Paid Received': totalPaid,
+                    'Pending Amount': totalPending,
+                  },
+                  palette: const [
+                    Color(0xFF1565C0),
+                    Color(0xFF2E7D32),
+                    Color(0xFFEF6C00),
                   ],
                 ),
                 const Divider(height: 28),
@@ -491,10 +782,29 @@ class _EmployeeHomeScreenState extends State<EmployeeHomeScreen> {
                   ),
                 ),
                 const Divider(height: 32),
-                Text(
-                  'Meri Bheji Hui Requests (${docs.length})',
-                  style: const TextStyle(
-                      fontSize: 16, fontWeight: FontWeight.bold),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Expanded(
+                      child: Text(
+                        'Meri Expenses History (${docs.length})',
+                        style: const TextStyle(
+                            fontSize: 16, fontWeight: FontWeight.bold),
+                      ),
+                    ),
+                    if (docs.isNotEmpty) ...[
+                      IconButton(
+                        icon: const Icon(Icons.picture_as_pdf, color: Colors.red),
+                        tooltip: 'Download History PDF',
+                        onPressed: () => _downloadUserPdf(docs),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.table_chart, color: Colors.green),
+                        tooltip: 'Download History Excel',
+                        onPressed: () => _downloadUserExcel(docs),
+                      ),
+                    ],
+                  ],
                 ),
                 const SizedBox(height: 8),
                 if (!snap.hasData)
@@ -509,9 +819,7 @@ class _EmployeeHomeScreenState extends State<EmployeeHomeScreen> {
                     itemBuilder: (context, i) {
                       final d = docs[i].data() as ExpenseRecord;
                       final ts = d['createdAt'] as Timestamp?;
-                      final dateStr = ts != null
-                          ? DateFormat('dd MMM yyyy').format(ts.toDate())
-                          : 'Just now';
+                      final dateStr = formatDateTime(ts);
                       return Card(
                         child: ListTile(
                           title: Text(
@@ -519,7 +827,7 @@ class _EmployeeHomeScreenState extends State<EmployeeHomeScreen> {
                             style: const TextStyle(fontWeight: FontWeight.bold),
                           ),
                           subtitle: Text(
-                            'Date: $dateStr\nStatus: ${d['status'].toString().toUpperCase()} | Paid: Rs.${d['paidAmount']}',
+                            '$dateStr\nStatus: ${d['status'].toString().toUpperCase()} | Paid: Rs.${d['paidAmount']}',
                           ),
                           isThreeLine: true,
                           trailing: IconButton(
@@ -582,7 +890,7 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
         onDestinationSelected: (i) => setState(() => _tabIndex = i),
         destinations: const [
           NavigationDestination(
-              icon: Icon(Icons.dashboard), label: 'Approvals'),
+              icon: Icon(Icons.dashboard), label: 'Dashboard'),
           NavigationDestination(
               icon: Icon(Icons.folder_shared), label: 'Dept View'),
           NavigationDestination(icon: Icon(Icons.apartment), label: 'Depts'),
@@ -594,7 +902,7 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
   }
 }
 
-// ---------- TAB 1: ADMIN APPROVALS & LIVE TODAY SUMMARY ----------
+// ---------- TAB 1: COLORFUL GRAPHICAL DASHBOARD & APPROVALS ----------
 class AdminApprovalsAndDashboardTab extends StatelessWidget {
   const AdminApprovalsAndDashboardTab({super.key});
 
@@ -612,49 +920,113 @@ class AdminApprovalsAndDashboardTab extends StatelessWidget {
         final docs = snap.data!.docs;
 
         double todayTotal = 0;
+        double monthTotal = 0;
+        double totalPaid = 0;
+        double pendingTotal = 0;
+        final Map<String, double> deptTotals = {};
         final now = DateTime.now();
+
         for (var doc in docs) {
           final data = doc.data() as ExpenseRecord;
+          final amt = ((data['amount'] ?? 0) as num).toDouble();
+          final paid = ((data['paidAmount'] ?? 0) as num).toDouble();
+          final dept = (data['department'] ?? 'Other').toString();
+
+          deptTotals[dept] = (deptTotals[dept] ?? 0) + amt;
+          totalPaid += paid;
+          if (data['status'] == 'pending_admin') {
+            pendingTotal += amt;
+          }
+
           final ts = data['createdAt'] as Timestamp?;
           if (ts != null) {
             final dt = ts.toDate();
-            if (dt.year == now.year &&
-                dt.month == now.month &&
-                dt.day == now.day) {
-              todayTotal += ((data['amount'] ?? 0) as num).toDouble();
+            if (dt.year == now.year && dt.month == now.month) {
+              monthTotal += amt;
+              if (dt.day == now.day) {
+                todayTotal += amt;
+              }
             }
           }
         }
 
-        return Column(
-          children: [
-            Card(
-              margin: const EdgeInsets.all(12),
-              color: Colors.green.shade50,
-              child: ListTile(
-                title: const Text(
-                  "Aaj Ka Total Kharcha (Today's Expense)",
-                  style: TextStyle(fontWeight: FontWeight.bold),
-                ),
-                trailing: Text(
-                  'Rs.${todayTotal.toStringAsFixed(2)}',
-                  style: const TextStyle(
-                    fontSize: 20,
-                    fontWeight: FontWeight.bold,
-                    color: Colors.green,
+        return SingleChildScrollView(
+          padding: const EdgeInsets.all(12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: GradientStatCard(
+                      title: 'Aaj Ka Kharcha',
+                      value: 'Rs.${todayTotal.toStringAsFixed(0)}',
+                      icon: Icons.today,
+                      colors: const [Color(0xFF1B5E20), Color(0xFF43A047)],
+                    ),
                   ),
-                ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: GradientStatCard(
+                      title: 'Is Mahine Ka',
+                      value: 'Rs.${monthTotal.toStringAsFixed(0)}',
+                      icon: Icons.calendar_month,
+                      colors: const [Color(0xFF0D47A1), Color(0xFF1E88E5)],
+                    ),
+                  ),
+                ],
               ),
-            ),
-            Expanded(
-              child: ListView.builder(
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(
+                    child: GradientStatCard(
+                      title: 'Pending Approval',
+                      value: 'Rs.${pendingTotal.toStringAsFixed(0)}',
+                      icon: Icons.pending_actions,
+                      colors: const [Color(0xFFE65100), Color(0xFFFB8C00)],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: GradientStatCard(
+                      title: 'Total Paid',
+                      value: 'Rs.${totalPaid.toStringAsFixed(0)}',
+                      icon: Icons.payments,
+                      colors: const [Color(0xFF4A148C), Color(0xFF8E24AA)],
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              GraphicalBreakdownCard(
+                heading: 'Department-Wise Expense Graph',
+                values: deptTotals,
+                palette: const [
+                  Color(0xFF1E88E5),
+                  Color(0xFF43A047),
+                  Color(0xFFFB8C00),
+                  Color(0xFF8E24AA),
+                  Color(0xFFE53935),
+                  Color(0xFF00897B),
+                ],
+              ),
+              const SizedBox(height: 14),
+              const Text(
+                'Recent Expense Requests',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+              ),
+              const SizedBox(height: 6),
+              ListView.builder(
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
                 itemCount: docs.length,
                 itemBuilder: (context, i) {
                   final doc = docs[i];
                   final d = doc.data() as ExpenseRecord;
+                  final ts = d['createdAt'] as Timestamp?;
                   return Card(
-                    margin:
-                        const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                    margin: const EdgeInsets.symmetric(vertical: 6),
                     child: Padding(
                       padding: const EdgeInsets.all(12),
                       child: Column(
@@ -666,6 +1038,11 @@ class AdminApprovalsAndDashboardTab extends StatelessWidget {
                                 fontWeight: FontWeight.bold, fontSize: 16),
                           ),
                           Text('By: ${d['userName']} (${d['department']})'),
+                          Text(
+                            'Time: ${formatDateTime(ts)}',
+                            style: const TextStyle(
+                                fontSize: 12, color: Colors.black54),
+                          ),
                           Text(
                               'Status: ${d['status']} | Paid: Rs.${d['paidAmount']} (${d['paymentMode']})'),
                           const SizedBox(height: 8),
@@ -703,8 +1080,8 @@ class AdminApprovalsAndDashboardTab extends StatelessWidget {
                   );
                 },
               ),
-            ),
-          ],
+            ],
+          ),
         );
       },
     );
@@ -809,9 +1186,7 @@ class _AdminDepartmentWiseViewTabState
                             itemBuilder: (context, i) {
                               final d = filtered[i].data() as ExpenseRecord;
                               final ts = d['createdAt'] as Timestamp?;
-                              final dtStr = ts != null
-                                  ? DateFormat('dd-MM-yyyy').format(ts.toDate())
-                                  : '';
+                              final dtStr = formatDateTime(ts);
                               return Card(
                                 margin: const EdgeInsets.symmetric(
                                     horizontal: 12, vertical: 5),
@@ -822,7 +1197,7 @@ class _AdminDepartmentWiseViewTabState
                                         fontWeight: FontWeight.bold),
                                   ),
                                   subtitle: Text(
-                                    '${d['userName']} (${d['department']}) | $dtStr\nStatus: ${d['status']} | Paid: Rs.${d['paidAmount']}',
+                                    '${d['userName']} (${d['department']})\n$dtStr | Status: ${d['status']} | Paid: Rs.${d['paidAmount']}',
                                   ),
                                   isThreeLine: true,
                                   trailing: IconButton(
@@ -1165,7 +1540,7 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
     var excel = xl.Excel.createExcel();
     xl.Sheet sheet = excel['Expenses'];
     sheet.appendRow([
-      xl.TextCellValue('Date'),
+      xl.TextCellValue('Date & Time'),
       xl.TextCellValue('Department'),
       xl.TextCellValue('Employee'),
       xl.TextCellValue('Title'),
@@ -1175,9 +1550,9 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
     ]);
 
     for (var d in data) {
-      final dt = (d['createdAt'] as Timestamp?)?.toDate() ?? DateTime.now();
+      final ts = d['createdAt'] as Timestamp?;
       sheet.appendRow([
-        xl.TextCellValue(DateFormat('dd-MM-yyyy').format(dt)),
+        xl.TextCellValue(formatDateTime(ts)),
         xl.TextCellValue((d['department'] ?? '').toString()),
         xl.TextCellValue((d['userName'] ?? '').toString()),
         xl.TextCellValue((d['title'] ?? '').toString()),
@@ -1211,7 +1586,7 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
           ),
           pw.TableHelper.fromTextArray(
             headers: [
-              'Date',
+              'Date & Time',
               'Dept',
               'Employee',
               'Title',
@@ -1220,10 +1595,9 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
               'Status',
             ],
             data: data.map((d) {
-              final dt =
-                  (d['createdAt'] as Timestamp?)?.toDate() ?? DateTime.now();
+              final ts = d['createdAt'] as Timestamp?;
               return [
-                DateFormat('dd/MM/yy').format(dt),
+                formatDateTime(ts),
                 (d['department'] ?? '').toString(),
                 (d['userName'] ?? '').toString(),
                 (d['title'] ?? '').toString(),
@@ -1247,12 +1621,12 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
   }
 
   Future<void> _exportCsv(List<ExpenseRecord> data) async {
-    final buffer =
-        StringBuffer('Date,Department,Employee,Title,Claimed,Paid,Status\n');
+    final buffer = StringBuffer(
+        'Date & Time,Department,Employee,Title,Claimed,Paid,Status\n');
     for (var d in data) {
-      final dt = (d['createdAt'] as Timestamp?)?.toDate() ?? DateTime.now();
+      final ts = d['createdAt'] as Timestamp?;
       buffer.writeln(
-          '${DateFormat('dd-MM-yyyy').format(dt)},"${d['department']}","${d['userName']}","${d['title']}",${d['amount']},${d['paidAmount']},${d['status']}');
+          '"${formatDateTime(ts)}","${d['department']}","${d['userName']}","${d['title']}",${d['amount']},${d['paidAmount']},${d['status']}');
     }
     final dir = await getTemporaryDirectory();
     final file =
@@ -1368,15 +1742,13 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
                             itemCount: filteredData.length,
                             itemBuilder: (context, i) {
                               final d = filteredData[i];
-                              final dt = (d['createdAt'] as Timestamp?)
-                                      ?.toDate() ??
-                                  DateTime.now();
+                              final ts = d['createdAt'] as Timestamp?;
                               return ListTile(
                                 dense: true,
                                 title: Text(
                                     '${d['title']} (${d['department']}) - Rs.${d['amount']}'),
                                 subtitle: Text(
-                                    '${d['userName']} | ${DateFormat('dd/MM/yy').format(dt)} | ${d['status']}'),
+                                    '${d['userName']} | ${formatDateTime(ts)} | ${d['status']}'),
                                 trailing: IconButton(
                                   icon: const Icon(Icons.receipt, size: 20),
                                   onPressed: () => showReceiptDialog(
@@ -1521,6 +1893,7 @@ class AccountantHomeScreen extends StatelessWidget {
             itemBuilder: (context, i) {
               final doc = docs[i];
               final d = doc.data() as ExpenseRecord;
+              final ts = d['createdAt'] as Timestamp?;
               final isPaid = d['status'] == 'paid';
 
               return Card(
@@ -1528,7 +1901,7 @@ class AccountantHomeScreen extends StatelessWidget {
                 child: ListTile(
                   title: Text('${d['title']} - Rs.${d['amount']}'),
                   subtitle: Text(
-                    '${d['userName']} (${d['department']})\nStatus: ${isPaid ? "PAID Rs.${d['paidAmount']} (${d['paymentMode']})" : "APPROVED BY ADMIN"}',
+                    '${d['userName']} (${d['department']}) | ${formatDateTime(ts)}\nStatus: ${isPaid ? "PAID Rs.${d['paidAmount']} (${d['paymentMode']})" : "APPROVED BY ADMIN"}',
                   ),
                   isThreeLine: true,
                   trailing: Row(
