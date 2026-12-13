@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:archive/archive.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:excel/excel.dart' as xl;
+import 'package:file_picker/file_picker.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
@@ -1951,6 +1952,15 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
           ],
         ),
         actions: [
+          IconButton(
+            icon: const Icon(Icons.upload_file_rounded,
+                color: Color(0xFF1B5E20)),
+            tooltip: 'Bulk Excel Import / Export',
+            onPressed: () => Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => const BulkExcelScreen()),
+            ),
+          ),
           if (_tabIndex != 0)
             IconButton(
               icon: const Icon(Icons.dashboard_outlined),
@@ -2681,6 +2691,31 @@ class _AdminApprovalsAndDashboardTabState
                 onTap: () => widget.onNavigateToTab(4),
               ),
             ],
+          ),
+          const SizedBox(height: 8),
+          Card(
+            color: const Color(0xFFE8F5E9),
+            elevation: 0,
+            child: ListTile(
+              leading: const CircleAvatar(
+                backgroundColor: Color(0xFF1B5E20),
+                child: Icon(Icons.table_view_rounded, color: Colors.white),
+              ),
+              title: const Text(
+                'Bulk Excel Import & Export',
+                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+              ),
+              subtitle: const Text(
+                'Register users (email & password), departments & categories via Excel',
+                style: TextStyle(fontSize: 12),
+              ),
+              trailing: const Icon(Icons.arrow_forward_ios,
+                  size: 16, color: Color(0xFF1B5E20)),
+              onTap: () => Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const BulkExcelScreen()),
+              ),
+            ),
           ),
           if (rejectedByAccCount > 0) ...[
             const SizedBox(height: 10),
@@ -3661,6 +3696,28 @@ class _AdminDepartmentsTabState extends State<AdminDepartmentsTab> {
       padding: const EdgeInsets.all(16),
       child: Column(
         children: [
+          Card(
+            color: const Color(0xFFE8F5E9),
+            elevation: 0,
+            margin: const EdgeInsets.only(bottom: 12),
+            child: ListTile(
+              dense: true,
+              leading: const Icon(Icons.upload_file_rounded,
+                  color: Color(0xFF1B5E20)),
+              title: const Text(
+                'Bulk Import / Export Departments (Excel)',
+                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+              ),
+              trailing: const Icon(Icons.arrow_forward_ios, size: 15),
+              onTap: () => Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (_) =>
+                      const BulkExcelScreen(initialExportScope: 'departments'),
+                ),
+              ),
+            ),
+          ),
           Row(
             children: [
               Expanded(
@@ -3894,6 +3951,33 @@ class _AdminUsersTabState extends State<AdminUsersTab> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          Card(
+            color: const Color(0xFFE8F5E9),
+            elevation: 0,
+            margin: const EdgeInsets.only(bottom: 14),
+            child: ListTile(
+              leading: const CircleAvatar(
+                backgroundColor: Color(0xFF1B5E20),
+                child: Icon(Icons.upload_file_rounded, color: Colors.white),
+              ),
+              title: const Text(
+                'Bulk Register Users via Excel',
+                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+              ),
+              subtitle: const Text(
+                'Import or export users (Name, Email, Password, Dept, Role) in bulk',
+                style: TextStyle(fontSize: 12),
+              ),
+              trailing: const Icon(Icons.arrow_forward_ios, size: 16),
+              onTap: () => Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (_) =>
+                      const BulkExcelScreen(initialExportScope: 'users'),
+                ),
+              ),
+            ),
+          ),
           const Text(
             'Create New Employee / Accountant',
             style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
@@ -6035,6 +6119,1022 @@ class _AccountantDashboardAndBillsTabState
           ),
         );
       },
+    );
+  }
+}
+
+
+// ==================== BULK EXCEL IMPORT & EXPORT SERVICE ====================
+String _excelCellToString(xl.Data? cell) {
+  final v = cell?.value;
+  if (v == null) return '';
+  if (v is xl.IntCellValue) return v.value.toString();
+  if (v is xl.DoubleCellValue) {
+    if (v.value == v.value.truncateToDouble()) {
+      return v.value.toInt().toString();
+    }
+    return v.value.toString();
+  }
+  return v.toString().trim();
+}
+
+class BulkImportReport {
+  int departmentsAdded = 0;
+  int departmentsSkipped = 0;
+  int categoriesAdded = 0;
+  int categoriesSkipped = 0;
+  int usersAdded = 0;
+  int usersSkipped = 0;
+  int usersFailed = 0;
+  final List<String> logs = <String>[];
+
+  int get totalAdded => departmentsAdded + categoriesAdded + usersAdded;
+}
+
+class BulkExcelService {
+  static Uint8List buildSampleTemplateBytes() {
+    final excel = xl.Excel.createExcel();
+    final boldStyle = xl.CellStyle(bold: true);
+
+    // Sheet 1: Departments
+    final deptSheet = excel['Departments'];
+    excel.setDefaultSheet('Departments');
+    deptSheet.appendRow([xl.TextCellValue('Department Name')]);
+    deptSheet
+        .cell(xl.CellIndex.indexByColumnRow(columnIndex: 0, rowIndex: 0))
+        .cellStyle = boldStyle;
+    for (final sample in [
+      'Panchakarma',
+      'Hospital & OPD',
+      'Dravyaguna',
+      'Accounts',
+      'Admin Office',
+    ]) {
+      deptSheet.appendRow([xl.TextCellValue(sample)]);
+    }
+
+    // Sheet 2: Categories
+    final catSheet = excel['Categories'];
+    catSheet.appendRow([xl.TextCellValue('Category Name')]);
+    catSheet
+        .cell(xl.CellIndex.indexByColumnRow(columnIndex: 0, rowIndex: 0))
+        .cellStyle = boldStyle;
+    for (final sample in [
+      'Hostel & Mess',
+      'Library & Journals',
+      'Medical Camp',
+    ]) {
+      catSheet.appendRow([xl.TextCellValue(sample)]);
+    }
+
+    // Sheet 3: Users
+    final userSheet = excel['Users'];
+    userSheet.appendRow([
+      xl.TextCellValue('Full Name'),
+      xl.TextCellValue('Email ID'),
+      xl.TextCellValue('Password'),
+      xl.TextCellValue('Department'),
+      xl.TextCellValue('Role'),
+    ]);
+    for (int c = 0; c < 5; c++) {
+      userSheet
+          .cell(xl.CellIndex.indexByColumnRow(columnIndex: c, rowIndex: 0))
+          .cellStyle = boldStyle;
+    }
+    userSheet.appendRow([
+      xl.TextCellValue('Dr. Amit Sharma'),
+      xl.TextCellValue('amit.sharma@rpam.org'),
+      xl.TextCellValue('Rpam@1234'),
+      xl.TextCellValue('Panchakarma'),
+      xl.TextCellValue('employee'),
+    ]);
+    userSheet.appendRow([
+      xl.TextCellValue('Priya Patil'),
+      xl.TextCellValue('accounts@rpam.org'),
+      xl.TextCellValue('Acc@1234'),
+      xl.TextCellValue('Accounts'),
+      xl.TextCellValue('accountant'),
+    ]);
+
+    if (excel.tables.containsKey('Sheet1')) {
+      excel.delete('Sheet1');
+    }
+    return Uint8List.fromList(excel.encode() ?? <int>[]);
+  }
+
+  static Future<Uint8List> buildMasterExportBytes({
+    bool includeDepartments = true,
+    bool includeCategories = true,
+    bool includeUsers = true,
+  }) async {
+    final excel = xl.Excel.createExcel();
+    final boldStyle = xl.CellStyle(bold: true);
+    String? firstSheet;
+
+    if (includeDepartments) {
+      final snap = await FirebaseFirestore.instance
+          .collection('departments')
+          .orderBy('name')
+          .get();
+      final sheet = excel['Departments'];
+      firstSheet ??= 'Departments';
+      sheet.appendRow([
+        xl.TextCellValue('Department Name'),
+        xl.TextCellValue('Created At'),
+      ]);
+      for (int c = 0; c < 2; c++) {
+        sheet
+            .cell(xl.CellIndex.indexByColumnRow(columnIndex: c, rowIndex: 0))
+            .cellStyle = boldStyle;
+      }
+      for (final doc in snap.docs) {
+        final d = doc.data();
+        sheet.appendRow([
+          xl.TextCellValue((d['name'] ?? '').toString()),
+          xl.TextCellValue(formatDateTime(d['createdAt'] as Timestamp?)),
+        ]);
+      }
+    }
+
+    if (includeCategories) {
+      final snap = await FirebaseFirestore.instance
+          .collection('categories')
+          .orderBy('name')
+          .get();
+      final allCats = mergeCategories(snap);
+      final defaultSet =
+          expenseCategories.map((e) => e.toLowerCase()).toSet();
+      final sheet = excel['Categories'];
+      firstSheet ??= 'Categories';
+      sheet.appendRow([
+        xl.TextCellValue('Category Name'),
+        xl.TextCellValue('Type'),
+      ]);
+      for (int c = 0; c < 2; c++) {
+        sheet
+            .cell(xl.CellIndex.indexByColumnRow(columnIndex: c, rowIndex: 0))
+            .cellStyle = boldStyle;
+      }
+      for (final cat in allCats) {
+        sheet.appendRow([
+          xl.TextCellValue(cat),
+          xl.TextCellValue(
+              defaultSet.contains(cat.toLowerCase()) ? 'Default' : 'Custom'),
+        ]);
+      }
+    }
+
+    if (includeUsers) {
+      final snap = await FirebaseFirestore.instance.collection('users').get();
+      final sheet = excel['Users'];
+      firstSheet ??= 'Users';
+      sheet.appendRow([
+        xl.TextCellValue('Full Name'),
+        xl.TextCellValue('Email ID'),
+        xl.TextCellValue('Password'),
+        xl.TextCellValue('Department'),
+        xl.TextCellValue('Role'),
+        xl.TextCellValue('Last Login'),
+        xl.TextCellValue('Last Device'),
+        xl.TextCellValue('Last IP'),
+      ]);
+      for (int c = 0; c < 8; c++) {
+        sheet
+            .cell(xl.CellIndex.indexByColumnRow(columnIndex: c, rowIndex: 0))
+            .cellStyle = boldStyle;
+      }
+      for (final doc in snap.docs) {
+        final u = doc.data();
+        sheet.appendRow([
+          xl.TextCellValue((u['name'] ?? '').toString()),
+          xl.TextCellValue((u['email'] ?? '').toString()),
+          xl.TextCellValue(''),
+          xl.TextCellValue((u['department'] ?? '').toString()),
+          xl.TextCellValue((u['role'] ?? 'employee').toString()),
+          xl.TextCellValue(formatDateTime(u['lastLoginAt'] as Timestamp?)),
+          xl.TextCellValue((u['lastDevice'] ?? '').toString()),
+          xl.TextCellValue((u['lastIp'] ?? '').toString()),
+        ]);
+      }
+    }
+
+    if (firstSheet != null) {
+      excel.setDefaultSheet(firstSheet);
+      if (excel.tables.containsKey('Sheet1')) {
+        excel.delete('Sheet1');
+      }
+    }
+    return Uint8List.fromList(excel.encode() ?? <int>[]);
+  }
+
+  static Future<BulkImportReport> importFromExcelBytes(
+    Uint8List bytes, {
+    void Function(String status, double progress)? onProgress,
+  }) async {
+    final report = BulkImportReport();
+    final excel = xl.Excel.decodeBytes(bytes);
+
+    if (excel.tables.isEmpty) {
+      report.logs.add('Excel file contains no worksheets.');
+      return report;
+    }
+
+    onProgress?.call('Reading existing records from database...', 0.05);
+
+    final existingDeptSnap =
+        await FirebaseFirestore.instance.collection('departments').get();
+    final existingDepts = <String>{
+      for (final doc in existingDeptSnap.docs)
+        (doc.data()['name'] ?? '').toString().trim().toLowerCase(),
+    };
+
+    final existingCatSnap =
+        await FirebaseFirestore.instance.collection('categories').get();
+    final existingCats = <String>{
+      for (final c in mergeCategories(existingCatSnap)) c.toLowerCase(),
+    };
+
+    final existingUsersSnap =
+        await FirebaseFirestore.instance.collection('users').get();
+    final existingEmails = <String>{
+      for (final doc in existingUsersSnap.docs)
+        (doc.data()['email'] ?? '').toString().trim().toLowerCase(),
+    };
+
+    final List<List<String>> deptRows = [];
+    final List<List<String>> catRows = [];
+    final List<List<String>> userRows = [];
+
+    for (final entry in excel.tables.entries) {
+      final sheetName = entry.key.trim().toLowerCase();
+      final rawRows = entry.value.rows
+          .map((row) => row.map(_excelCellToString).toList())
+          .where((row) => row.any((cell) => cell.isNotEmpty))
+          .toList();
+      if (rawRows.isEmpty) continue;
+
+      final firstRowLower =
+          rawRows.first.map((c) => c.toLowerCase()).join(' ');
+
+      if (sheetName.contains('dept') || sheetName.contains('department')) {
+        deptRows.addAll(rawRows);
+      } else if (sheetName.contains('cat')) {
+        catRows.addAll(rawRows);
+      } else if (sheetName.contains('user') ||
+          sheetName.contains('emp') ||
+          sheetName.contains('staff')) {
+        userRows.addAll(rawRows);
+      } else {
+        // Fallback auto-detection by header columns for single-sheet uploads
+        if (firstRowLower.contains('email') &&
+            (firstRowLower.contains('password') ||
+                firstRowLower.contains('pass'))) {
+          userRows.addAll(rawRows);
+        } else if (firstRowLower.contains('category')) {
+          catRows.addAll(rawRows);
+        } else if (firstRowLower.contains('department') ||
+            firstRowLower.contains('dept')) {
+          deptRows.addAll(rawRows);
+        } else {
+          report.logs.add(
+              'Skipped unrecognized sheet "${entry.key}". Rename sheet to Departments, Categories, or Users.');
+        }
+      }
+    }
+
+    // 1. Import Departments
+    if (deptRows.isNotEmpty) {
+      onProgress?.call('Importing departments...', 0.2);
+      for (int i = 0; i < deptRows.length; i++) {
+        final name = deptRows[i].isNotEmpty ? deptRows[i][0].trim() : '';
+        if (name.isEmpty) continue;
+        final lower = name.toLowerCase();
+        if (i == 0 &&
+            (lower == 'department' ||
+                lower == 'department name' ||
+                lower == 'name')) {
+          continue;
+        }
+        if (existingDepts.contains(lower)) {
+          report.departmentsSkipped++;
+          continue;
+        }
+        await FirebaseFirestore.instance.collection('departments').add({
+          'name': name,
+          'createdAt': FieldValue.serverTimestamp(),
+        });
+        existingDepts.add(lower);
+        report.departmentsAdded++;
+        report.logs.add('Department added: $name');
+      }
+    }
+
+    // 2. Import Categories
+    if (catRows.isNotEmpty) {
+      onProgress?.call('Importing categories...', 0.35);
+      for (int i = 0; i < catRows.length; i++) {
+        final name = catRows[i].isNotEmpty ? catRows[i][0].trim() : '';
+        if (name.isEmpty) continue;
+        final lower = name.toLowerCase();
+        if (i == 0 &&
+            (lower == 'category' ||
+                lower == 'category name' ||
+                lower == 'name')) {
+          continue;
+        }
+        if (existingCats.contains(lower)) {
+          report.categoriesSkipped++;
+          continue;
+        }
+        await FirebaseFirestore.instance.collection('categories').add({
+          'name': name,
+          'createdAt': FieldValue.serverTimestamp(),
+        });
+        existingCats.add(lower);
+        report.categoriesAdded++;
+        report.logs.add('Category added: $name');
+      }
+    }
+
+    // 3. Bulk Register Users (with Email ID & Password)
+    if (userRows.isNotEmpty) {
+      int nameIdx = 0;
+      int emailIdx = 1;
+      int passIdx = 2;
+      int deptIdx = 3;
+      int roleIdx = 4;
+      int startRow = 0;
+
+      final headerCells =
+          userRows.first.map((c) => c.trim().toLowerCase()).toList();
+      final hasHeader = headerCells.any((c) =>
+          c.contains('email') ||
+          c.contains('password') ||
+          c.contains('full name') ||
+          c == 'name');
+      if (hasHeader) {
+        startRow = 1;
+        for (int c = 0; c < headerCells.length; c++) {
+          final h = headerCells[c];
+          if (h.contains('name')) nameIdx = c;
+          if (h.contains('email') || h.contains('user id')) emailIdx = c;
+          if (h.contains('pass')) passIdx = c;
+          if (h.contains('dept') || h.contains('department')) deptIdx = c;
+          if (h.contains('role')) roleIdx = c;
+        }
+      }
+
+      final totalToProcess = (userRows.length - startRow).clamp(0, 100000);
+      FirebaseApp? tempApp;
+      try {
+        if (totalToProcess > 0) {
+          tempApp = await Firebase.initializeApp(
+            name: 'TempBulkCreate_${DateTime.now().millisecondsSinceEpoch}',
+            options: Firebase.app().options,
+          );
+          final tempAuth = FirebaseAuth.instanceFor(app: tempApp);
+
+          for (int i = startRow; i < userRows.length; i++) {
+            final row = userRows[i];
+            final rowNum = i + 1;
+            final progress = 0.4 +
+                (0.58 * ((i - startRow + 1) / (totalToProcess == 0 ? 1 : totalToProcess)));
+
+            String getCol(int idx) =>
+                idx >= 0 && idx < row.length ? row[idx].trim() : '';
+
+            final name = getCol(nameIdx);
+            final email = getCol(emailIdx);
+            final password = getCol(passIdx);
+            final dept = getCol(deptIdx);
+            final rawRole = getCol(roleIdx).toLowerCase();
+
+            onProgress?.call(
+              'Registering user ${i - startRow + 1} of $totalToProcess ($email)...',
+              progress,
+            );
+
+            if (name.isEmpty && email.isEmpty) continue;
+
+            if (name.isEmpty || email.isEmpty || !email.contains('@')) {
+              report.usersFailed++;
+              report.logs.add(
+                  'Row $rowNum ($email): Skipped — valid Full Name and Email ID are required.');
+              continue;
+            }
+
+            if (existingEmails.contains(email.toLowerCase())) {
+              report.usersSkipped++;
+              report.logs.add('Row $rowNum ($email): Already registered (skipped).');
+              continue;
+            }
+
+            if (password.length < 6) {
+              report.usersFailed++;
+              report.logs.add(
+                  'Row $rowNum ($email): Failed — password must be at least 6 characters.');
+              continue;
+            }
+
+            final assignedDept = dept.isNotEmpty ? dept : 'General';
+            if (!existingDepts.contains(assignedDept.toLowerCase())) {
+              await FirebaseFirestore.instance.collection('departments').add({
+                'name': assignedDept,
+                'createdAt': FieldValue.serverTimestamp(),
+              });
+              existingDepts.add(assignedDept.toLowerCase());
+              report.departmentsAdded++;
+              report.logs.add('Auto-created department: $assignedDept');
+            }
+
+            final role = rawRole == 'admin'
+                ? 'admin'
+                : rawRole == 'accountant'
+                    ? 'accountant'
+                    : 'employee';
+
+            try {
+              final cred = await tempAuth.createUserWithEmailAndPassword(
+                email: email,
+                password: password,
+              );
+              await FirebaseFirestore.instance
+                  .collection('users')
+                  .doc(cred.user!.uid)
+                  .set({
+                'uid': cred.user!.uid,
+                'name': name,
+                'email': email,
+                'department': assignedDept,
+                'role': role,
+                'photoUrl': '',
+                'lastDevice': 'Not logged in yet',
+                'lastIp': '-',
+                'createdAt': FieldValue.serverTimestamp(),
+              });
+              await tempAuth.signOut();
+              existingEmails.add(email.toLowerCase());
+              report.usersAdded++;
+              report.logs.add('Registered: $name ($email) — $assignedDept [$role]');
+            } on FirebaseAuthException catch (e) {
+              if (e.code == 'email-already-in-use') {
+                report.usersSkipped++;
+                report.logs.add(
+                    'Row $rowNum ($email): Already exists in Auth (skipped).');
+              } else {
+                report.usersFailed++;
+                report.logs
+                    .add('Row $rowNum ($email): Auth error — ${e.message ?? e.code}');
+              }
+            } catch (e) {
+              report.usersFailed++;
+              report.logs.add('Row $rowNum ($email): Error — $e');
+            }
+          }
+        }
+      } finally {
+        await tempApp?.delete();
+      }
+    }
+
+    onProgress?.call('Bulk import completed!', 1.0);
+    return report;
+  }
+}
+
+// ==================== BULK EXCEL IMPORT & EXPORT SCREEN ====================
+class BulkExcelScreen extends StatefulWidget {
+  final String initialExportScope;
+  const BulkExcelScreen({
+    super.key,
+    this.initialExportScope = 'all',
+  });
+
+  @override
+  State<BulkExcelScreen> createState() => _BulkExcelScreenState();
+}
+
+class _BulkExcelScreenState extends State<BulkExcelScreen> {
+  late String _exportScope;
+  bool _busy = false;
+  String _progressText = '';
+  double _progressValue = 0;
+  BulkImportReport? _lastReport;
+
+  @override
+  void initState() {
+    super.initState();
+    _exportScope = widget.initialExportScope;
+  }
+
+  Future<void> _handleTemplateAction(String action) async {
+    setState(() {
+      _busy = true;
+      _progressText = 'Generating sample Excel template...';
+      _progressValue = 0.4;
+    });
+    try {
+      final bytes = BulkExcelService.buildSampleTemplateBytes();
+      final file = await ReportExportService.saveFile(
+        bytes: bytes,
+        fileName: 'RPAM_Bulk_Registration_Template.xlsx',
+      );
+      if (action == 'share') {
+        await Share.shareXFiles(
+          [XFile(file.path)],
+          text: 'RPAM Bulk Registration Excel Template (Departments, Categories, Users)',
+        );
+      } else if (action == 'view') {
+        final res = await OpenFilex.open(file.path);
+        if (res.type != ResultType.done && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                  'Template saved at ${file.path}. No Excel app found (${res.message}).'),
+            ),
+          );
+        }
+      } else if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Template downloaded: ${file.path}'),
+            backgroundColor: Colors.green,
+            action: SnackBarAction(
+              label: 'VIEW',
+              textColor: Colors.white,
+              onPressed: () => OpenFilex.open(file.path),
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Template error: $e'), backgroundColor: Colors.red),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _progressText = '';
+        });
+      }
+    }
+  }
+
+  Future<void> _handleExportAction(String action) async {
+    setState(() {
+      _busy = true;
+      _progressText = 'Exporting records to Excel...';
+      _progressValue = 0.5;
+    });
+    try {
+      final bytes = await BulkExcelService.buildMasterExportBytes(
+        includeDepartments: _exportScope == 'all' || _exportScope == 'departments',
+        includeCategories: _exportScope == 'all' || _exportScope == 'categories',
+        includeUsers: _exportScope == 'all' || _exportScope == 'users',
+      );
+      final fileName =
+          'RPAM_Export_${_sanitizeFilePart(_exportScope)}_${DateFormat('yyyyMMdd_HHmm').format(DateTime.now())}.xlsx';
+      final file = await ReportExportService.saveFile(
+        bytes: bytes,
+        fileName: fileName,
+      );
+      if (action == 'share') {
+        await Share.shareXFiles(
+          [XFile(file.path)],
+          text: 'RPAM Master Data Export ($_exportScope)',
+        );
+      } else if (action == 'view') {
+        final res = await OpenFilex.open(file.path);
+        if (res.type != ResultType.done && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                  'Excel exported at ${file.path}. No Excel app found (${res.message}).'),
+            ),
+          );
+        }
+      } else if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Exported Excel saved: ${file.path}'),
+            backgroundColor: Colors.green,
+            action: SnackBarAction(
+              label: 'VIEW',
+              textColor: Colors.white,
+              onPressed: () => OpenFilex.open(file.path),
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Export error: $e'), backgroundColor: Colors.red),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _progressText = '';
+        });
+      }
+    }
+  }
+
+  Future<void> _pickAndImportExcel() async {
+    try {
+      final result = await FilePicker.platform.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: ['xlsx'],
+        withData: true,
+      );
+      if (result == null || result.files.isEmpty) return;
+
+      final picked = result.files.first;
+      Uint8List? bytes = picked.bytes;
+      if (bytes == null && picked.path != null) {
+        bytes = await File(picked.path!).readAsBytes();
+      }
+      if (bytes == null || bytes.isEmpty) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Could not read the selected Excel file.'),
+              backgroundColor: Colors.red,
+            ),
+          );
+        }
+        return;
+      }
+
+      setState(() {
+        _busy = true;
+        _progressText = 'Starting import for ${picked.name}...';
+        _progressValue = 0.05;
+        _lastReport = null;
+      });
+
+      final report = await BulkExcelService.importFromExcelBytes(
+        bytes,
+        onProgress: (status, progress) {
+          if (mounted) {
+            setState(() {
+              _progressText = status;
+              _progressValue = progress;
+            });
+          }
+        },
+      );
+
+      if (mounted) {
+        setState(() => _lastReport = report);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Import finished: ${report.usersAdded} Users, ${report.departmentsAdded} Depts, ${report.categoriesAdded} Categories added.',
+            ),
+            backgroundColor:
+                report.usersFailed > 0 ? Colors.orange.shade800 : Colors.green,
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Import failed: $e'),
+            backgroundColor: Colors.red,
+          ),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _progressText = '';
+        });
+      }
+    }
+  }
+
+  Widget _buildStatChip(String label, int value, Color color) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Text(
+        '$label: $value',
+        style: TextStyle(
+          color: color,
+          fontWeight: FontWeight.bold,
+          fontSize: 12,
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Bulk Excel Import & Export'),
+      ),
+      body: SingleChildScrollView(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (_busy) ...[
+              Card(
+                color: const Color(0xFFE8F5E9),
+                child: Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        _progressText.isEmpty ? 'Processing...' : _progressText,
+                        style: const TextStyle(fontWeight: FontWeight.bold),
+                      ),
+                      const SizedBox(height: 8),
+                      LinearProgressIndicator(value: _progressValue),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+            ],
+
+            // CARD 1: SAMPLE TEMPLATE
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Row(
+                      children: [
+                        Icon(Icons.file_copy_outlined,
+                            color: Color(0xFF1B5E20)),
+                        SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            '1. Download Sample Excel Template (.xlsx)',
+                            style: TextStyle(
+                                fontSize: 15, fontWeight: FontWeight.bold),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    const Text(
+                      'Contains 3 ready-to-fill sheets:\n'
+                      '• Departments: Department Name\n'
+                      '• Categories: Category Name\n'
+                      '• Users: Full Name, Email ID, Password, Department, Role (employee / accountant / admin)',
+                      style: TextStyle(fontSize: 12, color: Colors.black87),
+                    ),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: FilledButton.icon(
+                            onPressed: _busy
+                                ? null
+                                : () => _handleTemplateAction('download'),
+                            icon: const Icon(Icons.download, size: 17),
+                            label: const Text('Download'),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            onPressed: _busy
+                                ? null
+                                : () => _handleTemplateAction('share'),
+                            icon: const Icon(Icons.share, size: 17),
+                            label: const Text('Share'),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            onPressed: _busy
+                                ? null
+                                : () => _handleTemplateAction('view'),
+                            icon: const Icon(Icons.open_in_new, size: 17),
+                            label: const Text('View'),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
+
+            // CARD 2: BULK IMPORT
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Row(
+                      children: [
+                        Icon(Icons.upload_file_rounded,
+                            color: Color(0xFF0D47A1)),
+                        SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            '2. Bulk Import from Excel (.xlsx)',
+                            style: TextStyle(
+                                fontSize: 15, fontWeight: FontWeight.bold),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    const Text(
+                      'Upload a filled multi-sheet or single-sheet .xlsx file to bulk register users (with Email ID & Password), departments, and categories. Existing records are safely skipped and missing departments are created automatically.',
+                      style: TextStyle(fontSize: 12, color: Colors.black87),
+                    ),
+                    const SizedBox(height: 12),
+                    SizedBox(
+                      width: double.infinity,
+                      height: 46,
+                      child: FilledButton.icon(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: const Color(0xFF0D47A1),
+                        ),
+                        onPressed: _busy ? null : _pickAndImportExcel,
+                        icon: const Icon(Icons.file_upload),
+                        label: const Text('Select Excel File (.xlsx) & Import'),
+                      ),
+                    ),
+                    if (_lastReport != null) ...[
+                      const Divider(height: 24),
+                      const Text(
+                        'Import Summary',
+                        style: TextStyle(
+                            fontWeight: FontWeight.bold, fontSize: 14),
+                      ),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        children: [
+                          _buildStatChip('Users Added', _lastReport!.usersAdded,
+                              Colors.green.shade800),
+                          _buildStatChip('Depts Added',
+                              _lastReport!.departmentsAdded, Colors.blue.shade800),
+                          _buildStatChip('Categories Added',
+                              _lastReport!.categoriesAdded, Colors.purple.shade800),
+                          _buildStatChip(
+                              'Skipped',
+                              _lastReport!.usersSkipped +
+                                  _lastReport!.departmentsSkipped +
+                                  _lastReport!.categoriesSkipped,
+                              Colors.orange.shade800),
+                          _buildStatChip('Failed', _lastReport!.usersFailed,
+                              Colors.red.shade800),
+                        ],
+                      ),
+                      if (_lastReport!.logs.isNotEmpty) ...[
+                        const SizedBox(height: 10),
+                        Container(
+                          constraints: const BoxConstraints(maxHeight: 220),
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: Colors.grey.shade100,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: Colors.grey.shade300),
+                          ),
+                          child: ListView.builder(
+                            shrinkWrap: true,
+                            itemCount: _lastReport!.logs.length,
+                            itemBuilder: (_, idx) => Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 2),
+                              child: Text(
+                                '• ${_lastReport!.logs[idx]}',
+                                style: const TextStyle(fontSize: 11.5),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
+
+            // CARD 3: EXPORT EXISTING DATA
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Row(
+                      children: [
+                        Icon(Icons.table_chart_outlined,
+                            color: Color(0xFF6A1B9A)),
+                        SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            '3. Export Existing Data to Excel (.xlsx)',
+                            style: TextStyle(
+                                fontSize: 15, fontWeight: FontWeight.bold),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    const Text(
+                      'Export registered users, departments, and categories into a formatted Excel workbook.',
+                      style: TextStyle(fontSize: 12, color: Colors.black87),
+                    ),
+                    const SizedBox(height: 10),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      children: [
+                        ChoiceChip(
+                          label: const Text('All Data'),
+                          selected: _exportScope == 'all',
+                          onSelected: (_) =>
+                              setState(() => _exportScope = 'all'),
+                        ),
+                        ChoiceChip(
+                          label: const Text('Users Only'),
+                          selected: _exportScope == 'users',
+                          onSelected: (_) =>
+                              setState(() => _exportScope = 'users'),
+                        ),
+                        ChoiceChip(
+                          label: const Text('Departments'),
+                          selected: _exportScope == 'departments',
+                          onSelected: (_) =>
+                              setState(() => _exportScope = 'departments'),
+                        ),
+                        ChoiceChip(
+                          label: const Text('Categories'),
+                          selected: _exportScope == 'categories',
+                          onSelected: (_) =>
+                              setState(() => _exportScope = 'categories'),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: FilledButton.tonalIcon(
+                            onPressed: _busy
+                                ? null
+                                : () => _handleExportAction('download'),
+                            icon: const Icon(Icons.download, size: 17),
+                            label: const Text('Download'),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            onPressed: _busy
+                                ? null
+                                : () => _handleExportAction('share'),
+                            icon: const Icon(Icons.share, size: 17),
+                            label: const Text('Share'),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            onPressed: _busy
+                                ? null
+                                : () => _handleExportAction('view'),
+                            icon: const Icon(Icons.open_in_new, size: 17),
+                            label: const Text('View'),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
