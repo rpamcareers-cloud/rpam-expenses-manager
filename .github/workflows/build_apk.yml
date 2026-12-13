@@ -25,6 +25,7 @@ jobs:
         run: |
           flutter create --org com.rpam --project-name expensesmanager temp_app
           rm -rf temp_app/test
+          rm -f temp_app/analysis_options.yaml
 
           if [ -f "lib/main.dart" ]; then
             cp lib/main.dart temp_app/lib/main.dart
