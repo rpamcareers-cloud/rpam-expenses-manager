@@ -6,11 +6,13 @@ import 'package:excel/excel.dart' as xl;
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show rootBundle;
 import 'package:flutter_image_compress/flutter_image_compress.dart';
 import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
 import 'package:intl/intl.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:share_plus/share_plus.dart';
 
@@ -97,6 +99,118 @@ class RpamExpenseApp extends StatelessWidget {
 String formatDateTime(Timestamp? ts) {
   if (ts == null) return 'Just now';
   return DateFormat('dd MMM yyyy, hh:mm a').format(ts.toDate());
+}
+
+// ==================== OFFICIAL COLLEGE LETTERHEAD FOR PDF ====================
+Future<pw.Widget> buildPdfLetterhead(String reportTitle) async {
+  final logoBytes = await rootBundle.load('assets/logo.png');
+  final logoImage = pw.MemoryImage(logoBytes.buffer.asUint8List());
+
+  return pw.Column(
+    crossAxisAlignment: pw.CrossAxisAlignment.center,
+    children: [
+      pw.Row(
+        crossAxisAlignment: pw.CrossAxisAlignment.center,
+        children: [
+          pw.Image(logoImage, width: 65, height: 65),
+          pw.SizedBox(width: 10),
+          pw.Expanded(
+            child: pw.Column(
+              crossAxisAlignment: pw.CrossAxisAlignment.center,
+              children: [
+                pw.Text(
+                  "Shri Baliraja Shikshan Sanstha, Someshwar's",
+                  style: const pw.TextStyle(fontSize: 10),
+                ),
+                pw.Text(
+                  'RAMRAO PATIL AYURVED',
+                  style: pw.TextStyle(
+                    fontSize: 15,
+                    fontWeight: pw.FontWeight.bold,
+                    color: PdfColor.fromHex('#8B0000'),
+                  ),
+                ),
+                pw.Text(
+                  'MAHAVIDYALAYA & RUGNALAYA',
+                  style: pw.TextStyle(
+                    fontSize: 13,
+                    fontWeight: pw.FontWeight.bold,
+                    color: PdfColor.fromHex('#8B0000'),
+                  ),
+                ),
+                pw.Text(
+                  'BUS STAND ROAD, PURNA-431511 TQ.PURNA DIST. PARBHANI',
+                  style: const pw.TextStyle(fontSize: 8),
+                ),
+                pw.Text(
+                  'Mob: 7620515721, 8007002174 / Ph: (02452) 254725 / Fax: (02452) 255088',
+                  style: const pw.TextStyle(fontSize: 8),
+                ),
+                pw.Text(
+                  'Email: rpampp@gmail.com / www.rpayurvedcollege.org',
+                  style: const pw.TextStyle(fontSize: 8),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+      pw.SizedBox(height: 4),
+      pw.Divider(thickness: 1),
+      pw.Row(
+        mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+        children: [
+          pw.Text('1) Recognized by NCISM, New Delhi',
+              style: const pw.TextStyle(fontSize: 8)),
+          pw.Text(
+              '2) Affiliated to Maharashtra University of Health Sciences, Nashik',
+              style: const pw.TextStyle(fontSize: 8)),
+        ],
+      ),
+      pw.Divider(thickness: 1),
+      pw.Row(
+        mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+        children: [
+          pw.Text('RefNo: rpampp',
+              style: pw.TextStyle(fontSize: 9, fontWeight: pw.FontWeight.bold)),
+          pw.Text(
+              'Date: ${DateFormat('dd/MM/yyyy').format(DateTime.now())}',
+              style: pw.TextStyle(fontSize: 9, fontWeight: pw.FontWeight.bold)),
+        ],
+      ),
+      pw.SizedBox(height: 8),
+      pw.Text(reportTitle,
+          style: pw.TextStyle(fontSize: 12, fontWeight: pw.FontWeight.bold)),
+      pw.SizedBox(height: 8),
+    ],
+  );
+}
+
+void appendExcelLetterhead(xl.Sheet sheet, String reportTitle) {
+  sheet.appendRow([
+    xl.TextCellValue(
+        "Shri Baliraja Shikshan Sanstha, Someshwar's - RAMRAO PATIL AYURVED MAHAVIDYALAYA & RUGNALAYA")
+  ]);
+  sheet.appendRow([
+    xl.TextCellValue(
+        'BUS STAND ROAD, PURNA-431511 TQ.PURNA DIST. PARBHANI | Mob: 7620515721, 8007002174 | Email: rpampp@gmail.com')
+  ]);
+  sheet.appendRow([
+    xl.TextCellValue(
+        '1) Recognized by NCISM, New Delhi | 2) Affiliated to Maharashtra University of Health Sciences, Nashik')
+  ]);
+  sheet.appendRow([
+    xl.TextCellValue(
+        'RefNo: rpampp | Date: ${DateFormat('dd/MM/yyyy').format(DateTime.now())} | $reportTitle')
+  ]);
+  sheet.appendRow([xl.TextCellValue('')]);
+}
+
+String csvLetterheadHeader(String reportTitle) {
+  return '"Shri Baliraja Shikshan Sanstha, Someshwar\'s - RAMRAO PATIL AYURVED MAHAVIDYALAYA & RUGNALAYA"\n'
+      '"BUS STAND ROAD, PURNA-431511 TQ.PURNA DIST. PARBHANI | Mob: 7620515721, 8007002174 | Email: rpampp@gmail.com"\n'
+      '"1) Recognized by NCISM, New Delhi | 2) Affiliated to Maharashtra University of Health Sciences, Nashik"\n'
+      '"RefNo: rpampp | Date: ${DateFormat('dd/MM/yyyy').format(DateTime.now())} | $reportTitle"\n\n';
 }
 
 // ==================== RECEIPT VIEW & DOWNLOAD DIALOG ====================
@@ -213,7 +327,8 @@ class GraphicalBreakdownCard extends StatelessWidget {
             const SizedBox(height: 12),
             ...List.generate(entries.length, (i) {
               final e = entries[i];
-              final ratio = maxVal > 0 ? (e.value / maxVal).clamp(0.0, 1.0) : 0.0;
+              final ratio =
+                  maxVal > 0 ? (e.value / maxVal).clamp(0.0, 1.0) : 0.0;
               final barColor = palette[i % palette.length];
               return Padding(
                 padding: const EdgeInsets.only(bottom: 10),
@@ -409,12 +524,16 @@ class _LoginScreenState extends State<LoginScreen> {
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              const Icon(Icons.account_balance_wallet,
-                  size: 72, color: Color(0xFF1B5E20)),
+              Image.asset('assets/logo.png', height: 105),
               const SizedBox(height: 12),
               const Text(
                 'RPAM Expenses Manager',
                 style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
+              ),
+              const Text(
+                'Ramrao Patil Ayurved Mahavidyalaya & Rugnalaya',
+                style: TextStyle(fontSize: 12, color: Colors.black54),
+                textAlign: TextAlign.center,
               ),
               const SizedBox(height: 24),
               TextField(
@@ -561,14 +680,13 @@ class _EmployeeHomeScreenState extends State<EmployeeHomeScreen> {
     final pdf = pw.Document();
     final userName = (widget.userData['name'] ?? '').toString();
     final dept = (widget.userData['department'] ?? '').toString();
+    final header =
+        await buildPdfLetterhead('Expense Statement - $userName ($dept)');
 
     pdf.addPage(
       pw.MultiPage(
         build: (context) => [
-          pw.Header(
-            level: 0,
-            child: pw.Text('RPAM Expenses Statement - $userName ($dept)'),
-          ),
+          header,
           pw.TableHelper.fromTextArray(
             headers: ['Date & Time', 'Title', 'Claimed', 'Paid', 'Status'],
             data: docs.map((doc) {
@@ -587,14 +705,20 @@ class _EmployeeHomeScreenState extends State<EmployeeHomeScreen> {
       ),
     );
     final dir = await getTemporaryDirectory();
-    final file = File('${dir.path}/My_RPAM_Expenses_${userName.replaceAll(' ', '_')}.pdf');
+    final file = File(
+        '${dir.path}/My_RPAM_Expenses_${userName.replaceAll(' ', '_')}.pdf');
     await file.writeAsBytes(await pdf.save());
-    await Share.shareXFiles([XFile(file.path)], text: 'My RPAM Expense Statement');
+    await Share.shareXFiles([XFile(file.path)],
+        text: 'My RPAM Expense Statement');
   }
 
   Future<void> _downloadUserExcel(List<QueryDocumentSnapshot> docs) async {
+    final userName = (widget.userData['name'] ?? '').toString();
+    final dept = (widget.userData['department'] ?? '').toString();
     var excel = xl.Excel.createExcel();
     xl.Sheet sheet = excel['MyExpenses'];
+    appendExcelLetterhead(sheet, 'Expense Statement - $userName ($dept)');
+
     sheet.appendRow([
       xl.TextCellValue('Date & Time'),
       xl.TextCellValue('Title'),
@@ -794,12 +918,14 @@ class _EmployeeHomeScreenState extends State<EmployeeHomeScreen> {
                     ),
                     if (docs.isNotEmpty) ...[
                       IconButton(
-                        icon: const Icon(Icons.picture_as_pdf, color: Colors.red),
+                        icon:
+                            const Icon(Icons.picture_as_pdf, color: Colors.red),
                         tooltip: 'Download History PDF',
                         onPressed: () => _downloadUserPdf(docs),
                       ),
                       IconButton(
-                        icon: const Icon(Icons.table_chart, color: Colors.green),
+                        icon:
+                            const Icon(Icons.table_chart, color: Colors.green),
                         tooltip: 'Download History Excel',
                         onPressed: () => _downloadUserExcel(docs),
                       ),
@@ -1499,7 +1625,7 @@ class _AdminUsersTabState extends State<AdminUsersTab> {
   }
 }
 
-// ---------- TAB 5: REPORTS VIEW + DOWNLOAD (DAILY, WEEKLY, MONTHLY) ----------
+// ---------- TAB 5: REPORTS VIEW + DOWNLOAD WITH LETTERHEAD ----------
 class AdminReportsTab extends StatefulWidget {
   const AdminReportsTab({super.key});
 
@@ -1537,8 +1663,11 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
   }
 
   Future<void> _exportExcel(List<ExpenseRecord> data) async {
+    final title = '$_filterType Expense Report ($_selectedDept)';
     var excel = xl.Excel.createExcel();
     xl.Sheet sheet = excel['Expenses'];
+    appendExcelLetterhead(sheet, title);
+
     sheet.appendRow([
       xl.TextCellValue('Date & Time'),
       xl.TextCellValue('Department'),
@@ -1575,15 +1704,13 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
   }
 
   Future<void> _exportPdf(List<ExpenseRecord> data) async {
+    final title = '$_filterType Expense Report ($_selectedDept)';
+    final header = await buildPdfLetterhead(title);
     final pdf = pw.Document();
     pdf.addPage(
       pw.MultiPage(
         build: (context) => [
-          pw.Header(
-            level: 0,
-            child: pw.Text(
-                'RPAM Expenses Manager - $_filterType Report ($_selectedDept)'),
-          ),
+          header,
           pw.TableHelper.fromTextArray(
             headers: [
               'Date & Time',
@@ -1621,8 +1748,9 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
   }
 
   Future<void> _exportCsv(List<ExpenseRecord> data) async {
-    final buffer = StringBuffer(
-        'Date & Time,Department,Employee,Title,Claimed,Paid,Status\n');
+    final title = '$_filterType Expense Report ($_selectedDept)';
+    final buffer = StringBuffer(csvLetterheadHeader(title));
+    buffer.writeln('Date & Time,Department,Employee,Title,Claimed,Paid,Status');
     for (var d in data) {
       final ts = d['createdAt'] as Timestamp?;
       buffer.writeln(
