@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi' show Abi;
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 import 'package:archive/archive.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -11,7 +12,8 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show HardwareKeyboard, KeyEvent, rootBundle;
+import 'package:flutter/services.dart'
+    show HardwareKeyboard, KeyEvent, SystemUiOverlayStyle, rootBundle;
 import 'package:flutter_image_compress/flutter_image_compress.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
@@ -1362,6 +1364,172 @@ class _AuthGateState extends State<AuthGate> {
   }
 }
 
+// ==================== 3D ANIMATED LOGO MEDALLION ====================
+class Logo3DMedallion extends StatefulWidget {
+  final double size;
+  const Logo3DMedallion({super.key, this.size = 124});
+
+  @override
+  State<Logo3DMedallion> createState() => _Logo3DMedallionState();
+}
+
+class _Logo3DMedallionState extends State<Logo3DMedallion>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = AnimationController(
+      vsync: this,
+      duration: const Duration(seconds: 4),
+    )..repeat();
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final s = widget.size;
+    return AnimatedBuilder(
+      animation: _ctrl,
+      builder: (context, child) {
+        final angle = _ctrl.value * 2 * math.pi;
+        final floatY = math.sin(angle) * 3.5;
+        final rotY = math.sin(angle) * 0.11;
+        final rotX = math.cos(angle) * 0.05;
+        final shadowSpread = 2.0 + (1.0 - math.sin(angle)) * 1.5;
+
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Transform.translate(
+              offset: Offset(0, floatY),
+              child: Transform(
+                alignment: Alignment.center,
+                transform: Matrix4.identity()
+                  ..setEntry(3, 2, 0.0018)
+                  ..rotateX(rotX)
+                  ..rotateY(rotY),
+                child: Container(
+                  width: s,
+                  height: s,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    gradient: const LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: [
+                        Color(0xFFFFE082),
+                        Color(0xFFD49B1A),
+                        Color(0xFF1B5E20),
+                      ],
+                    ),
+                    boxShadow: [
+                      // 3D sculpted rim depth
+                      const BoxShadow(
+                        color: Color(0xFF0E3D13),
+                        offset: Offset(0, 6),
+                        blurRadius: 1,
+                        spreadRadius: 0,
+                      ),
+                      // Soft ambient elevation shadow
+                      BoxShadow(
+                        color: const Color(0xFF1B5E20).withValues(alpha: 0.28),
+                        offset: const Offset(0, 14),
+                        blurRadius: 22,
+                        spreadRadius: shadowSpread,
+                      ),
+                      // Warm golden rim glow
+                      BoxShadow(
+                        color: const Color(0xFFFFC107).withValues(alpha: 0.22),
+                        offset: const Offset(0, -2),
+                        blurRadius: 12,
+                        spreadRadius: 1,
+                      ),
+                    ],
+                  ),
+                  padding: const EdgeInsets.all(5),
+                  child: Container(
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      gradient: const RadialGradient(
+                        center: Alignment(-0.25, -0.35),
+                        radius: 0.95,
+                        colors: [
+                          Colors.white,
+                          Color(0xFFFAFDF9),
+                          Color(0xFFE8F1E8),
+                        ],
+                      ),
+                      border: Border.all(
+                        color: Colors.white.withValues(alpha: 0.9),
+                        width: 1.5,
+                      ),
+                    ),
+                    child: ClipOval(
+                      child: Stack(
+                        alignment: Alignment.center,
+                        children: [
+                          Padding(
+                            padding: EdgeInsets.all(s * 0.08),
+                            child: child!,
+                          ),
+                          // Glossy top-dome highlight for 3D glass finish
+                          Positioned.fill(
+                            child: IgnorePointer(
+                              child: DecoratedBox(
+                                decoration: BoxDecoration(
+                                  gradient: LinearGradient(
+                                    begin: Alignment.topLeft,
+                                    end: Alignment.bottomRight,
+                                    stops: const [0.0, 0.42, 0.55, 1.0],
+                                    colors: [
+                                      Colors.white.withValues(alpha: 0.42),
+                                      Colors.white.withValues(alpha: 0.08),
+                                      Colors.transparent,
+                                      Colors.black.withValues(alpha: 0.06),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
+            // Subtle elliptical ground reflection shadow
+            Container(
+              width: s * 0.62,
+              height: 8,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(20),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.14),
+                    blurRadius: 10,
+                    spreadRadius: 1,
+                  ),
+                ],
+              ),
+            ),
+          ],
+        );
+      },
+      child: Image.asset('assets/logo.png', fit: BoxFit.contain),
+    );
+  }
+}
+
 // ==================== LOGIN SCREEN ====================
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
@@ -1451,120 +1619,192 @@ class _LoginScreenState extends State<LoginScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      body: Center(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(24),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 420),
-            child: Card(
-              elevation: 2,
-              child: Padding(
-                padding: const EdgeInsets.all(24),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Image.asset('assets/logo.png', height: 96),
-                    const SizedBox(height: 12),
-                    const Text(
-                      'RPAM Expenses Manager',
-                      style:
-                          TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: SystemUiOverlayStyle.dark,
+      child: Scaffold(
+        body: Container(
+          decoration: const BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [
+                Color(0xFFE8F5E9),
+                Color(0xFFF6F8F6),
+                Color(0xFFEDF4EE),
+              ],
+            ),
+          ),
+          child: SafeArea(
+            child: Center(
+              child: SingleChildScrollView(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 420),
+                  child: Card(
+                    elevation: 6,
+                    shadowColor:
+                        const Color(0xFF1B5E20).withValues(alpha: 0.15),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(22),
                     ),
-                    const SizedBox(height: 4),
-                    const Text(
-                      'Ramrao Patil Ayurved Mahavidyalaya & Rugnalaya',
-                      style: TextStyle(fontSize: 12, color: Colors.black54),
-                      textAlign: TextAlign.center,
-                    ),
-                    const SizedBox(height: 24),
-                    TextField(
-                      controller: _emailCtrl,
-                      keyboardType: TextInputType.emailAddress,
-                      textInputAction: TextInputAction.next,
-                      decoration: const InputDecoration(
-                        labelText: 'User ID (Email)',
-                        prefixIcon: Icon(Icons.email_outlined),
-                        border: OutlineInputBorder(),
-                      ),
-                    ),
-                    const SizedBox(height: 14),
-                    TextField(
-                      controller: _passCtrl,
-                      obscureText: _obscure,
-                      onSubmitted: (_) => _loading ? null : _login(),
-                      decoration: InputDecoration(
-                        labelText: 'Password',
-                        prefixIcon: const Icon(Icons.lock_outline),
-                        suffixIcon: IconButton(
-                          icon: Icon(_obscure
-                              ? Icons.visibility
-                              : Icons.visibility_off),
-                          onPressed: () => setState(() => _obscure = !_obscure),
-                        ),
-                        border: const OutlineInputBorder(),
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: CheckboxListTile(
-                            value: _rememberMe,
-                            contentPadding: EdgeInsets.zero,
-                            controlAffinity: ListTileControlAffinity.leading,
-                            dense: true,
-                            title: const Text(
-                              'Remember User ID & Password',
-                              style: TextStyle(fontSize: 13),
-                            ),
-                            onChanged: (v) =>
-                                setState(() => _rememberMe = v ?? true),
-                          ),
-                        ),
-                        if (_hasSavedCredentials)
-                          TextButton(
-                            onPressed: () async {
-                              await SavedCredentialsHelper.clear();
-                              if (!mounted) return;
-                              setState(() {
-                                _emailCtrl.clear();
-                                _passCtrl.clear();
-                                _rememberMe = false;
-                                _hasSavedCredentials = false;
-                              });
-                            },
-                            child: const Text('Clear',
-                                style: TextStyle(fontSize: 12)),
-                          ),
-                      ],
-                    ),
-                    const SizedBox(height: 14),
-                    SizedBox(
-                      width: double.infinity,
-                      height: 48,
-                      child: FilledButton.icon(
-                        onPressed: _loading ? null : _login,
-                        icon: _loading
-                            ? const SizedBox(
-                                width: 18,
-                                height: 18,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                  color: Colors.white,
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(22, 26, 22, 22),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        children: [
+                          const Logo3DMedallion(size: 122),
+                          const SizedBox(height: 14),
+                          const SizedBox(
+                            width: double.infinity,
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              alignment: Alignment.center,
+                              child: Text(
+                                'RPAM Expenses Manager',
+                                textAlign: TextAlign.center,
+                                maxLines: 1,
+                                style: TextStyle(
+                                  fontSize: 23,
+                                  fontWeight: FontWeight.w800,
+                                  color: Color(0xFF1B5E20),
+                                  letterSpacing: 0.3,
                                 ),
-                              )
-                            : const Icon(Icons.login),
-                        label: Text(_loading ? 'Signing In...' : 'Login'),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Container(
+                            width: 56,
+                            height: 3.5,
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(4),
+                              gradient: const LinearGradient(
+                                colors: [
+                                  Color(0xFFD49B1A),
+                                  Color(0xFF1B5E20),
+                                ],
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          const Text(
+                            'Ramrao Patil Ayurved Mahavidyalaya & Rugnalaya',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: Colors.black54,
+                              height: 1.35,
+                              fontWeight: FontWeight.w500,
+                            ),
+                            textAlign: TextAlign.center,
+                          ),
+                          const SizedBox(height: 22),
+                          TextField(
+                            controller: _emailCtrl,
+                            keyboardType: TextInputType.emailAddress,
+                            textInputAction: TextInputAction.next,
+                            decoration: const InputDecoration(
+                              labelText: 'User ID (Email)',
+                              prefixIcon: Icon(Icons.email_outlined),
+                              border: OutlineInputBorder(),
+                            ),
+                          ),
+                          const SizedBox(height: 14),
+                          TextField(
+                            controller: _passCtrl,
+                            obscureText: _obscure,
+                            onSubmitted: (_) => _loading ? null : _login(),
+                            decoration: InputDecoration(
+                              labelText: 'Password',
+                              prefixIcon: const Icon(Icons.lock_outline),
+                              suffixIcon: IconButton(
+                                icon: Icon(_obscure
+                                    ? Icons.visibility
+                                    : Icons.visibility_off),
+                                onPressed: () =>
+                                    setState(() => _obscure = !_obscure),
+                              ),
+                              border: const OutlineInputBorder(),
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Row(
+                            children: [
+                              SizedBox(
+                                width: 28,
+                                height: 28,
+                                child: Checkbox(
+                                  value: _rememberMe,
+                                  materialTapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                  onChanged: (v) =>
+                                      setState(() => _rememberMe = v ?? true),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: GestureDetector(
+                                  onTap: () => setState(
+                                      () => _rememberMe = !_rememberMe),
+                                  child: const Text(
+                                    'Remember User ID & Password',
+                                    style: TextStyle(fontSize: 13),
+                                  ),
+                                ),
+                              ),
+                              if (_hasSavedCredentials)
+                                TextButton(
+                                  style: TextButton.styleFrom(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 8),
+                                    minimumSize: const Size(0, 32),
+                                  ),
+                                  onPressed: () async {
+                                    await SavedCredentialsHelper.clear();
+                                    if (!mounted) return;
+                                    setState(() {
+                                      _emailCtrl.clear();
+                                      _passCtrl.clear();
+                                      _rememberMe = false;
+                                      _hasSavedCredentials = false;
+                                    });
+                                  },
+                                  child: const Text('Clear',
+                                      style: TextStyle(fontSize: 12)),
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 16),
+                          SizedBox(
+                            width: double.infinity,
+                            height: 48,
+                            child: FilledButton.icon(
+                              onPressed: _loading ? null : _login,
+                              icon: _loading
+                                  ? const SizedBox(
+                                      width: 18,
+                                      height: 18,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                        color: Colors.white,
+                                      ),
+                                    )
+                                  : const Icon(Icons.login),
+                              label: Text(_loading ? 'Signing In...' : 'Login'),
+                            ),
+                          ),
+                          const SizedBox(height: 14),
+                          const Text(
+                            'Build v1.0.$currentAppBuild | Auto-logout after 10 min idle',
+                            style:
+                                TextStyle(fontSize: 11, color: Colors.black45),
+                            textAlign: TextAlign.center,
+                          ),
+                        ],
                       ),
                     ),
-                    const SizedBox(height: 12),
-                    const Text(
-                      'Build v1.0.$currentAppBuild | Auto-logout after 10 min idle',
-                      style: TextStyle(fontSize: 11, color: Colors.black45),
-                      textAlign: TextAlign.center,
-                    ),
-                  ],
+                  ),
                 ),
               ),
             ),
