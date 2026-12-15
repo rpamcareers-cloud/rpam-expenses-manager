@@ -3505,6 +3505,12 @@ class AdminHomeScreen extends StatefulWidget {
 class _AdminHomeScreenState extends State<AdminHomeScreen> {
   int _tabIndex = 0;
 
+  @override
+  void initState() {
+    super.initState();
+    unawaited(AppBackupService.runAutoDailyBackupIfDue());
+  }
+
   void _navigateToTab(int index) {
     if (index >= 0 && index < 5) {
       setState(() => _tabIndex = index);
@@ -3648,7 +3654,7 @@ class _AdminApprovalsAndDashboardTabState
   @override
   void initState() {
     super.initState();
-    _dashTabCtrl = TabController(length: 6, vsync: this);
+    _dashTabCtrl = TabController(length: 8, vsync: this);
   }
 
   @override
@@ -4101,6 +4107,13 @@ class _AdminApprovalsAndDashboardTabState
                                   icon:
                                       const Icon(Icons.label_outline, size: 18),
                                   text: 'Categories (${allCategories.length})'),
+                              const Tab(
+                                  icon: Icon(Icons.delete_sweep_outlined,
+                                      size: 18),
+                                  text: 'Delete Entries'),
+                              const Tab(
+                                  icon: Icon(Icons.backup_outlined, size: 18),
+                                  text: 'Backup & Restore'),
                             ],
                           ),
                         ),
@@ -4152,6 +4165,10 @@ class _AdminApprovalsAndDashboardTabState
                                 catTotals: catTotals,
                                 catCounts: catCounts,
                               ),
+                              // ===== TAB 6: DELETE USER ENTRIES (PENDING / APPROVED / ARCHIVE) =====
+                              const AdminDeleteEntriesTab(),
+                              // ===== TAB 7: AUTO & MANUAL DAILY INCREMENTAL BACKUP & RESTORE =====
+                              const AdminBackupRestoreTab(),
                             ],
                           ),
                         ),
@@ -4308,32 +4325,28 @@ class _AdminApprovalsAndDashboardTabState
                 color: const Color(0xFF6A1B9A),
                 onTap: () => widget.onNavigateToTab(4),
               ),
+              _buildQuickMenuTile(
+                label: 'Delete Entries',
+                icon: Icons.delete_sweep_rounded,
+                color: const Color(0xFFC62828),
+                onTap: () => _dashTabCtrl.animateTo(6),
+              ),
+              _buildQuickMenuTile(
+                label: 'Backup & Restore',
+                icon: Icons.backup_rounded,
+                color: const Color(0xFF00695C),
+                onTap: () => _dashTabCtrl.animateTo(7),
+              ),
+              _buildQuickMenuTile(
+                label: 'Bulk Excel',
+                icon: Icons.table_view_rounded,
+                color: const Color(0xFF1B5E20),
+                onTap: () => Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => const BulkExcelScreen()),
+                ),
+              ),
             ],
-          ),
-          const SizedBox(height: 8),
-          Card(
-            color: const Color(0xFFE8F5E9),
-            elevation: 0,
-            child: ListTile(
-              leading: const CircleAvatar(
-                backgroundColor: Color(0xFF1B5E20),
-                child: Icon(Icons.table_view_rounded, color: Colors.white),
-              ),
-              title: const Text(
-                'Bulk Excel Import & Export',
-                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
-              ),
-              subtitle: const Text(
-                'Register users (email & password), departments & categories via Excel',
-                style: TextStyle(fontSize: 12),
-              ),
-              trailing: const Icon(Icons.arrow_forward_ios,
-                  size: 16, color: Color(0xFF1B5E20)),
-              onTap: () => Navigator.push(
-                context,
-                MaterialPageRoute(builder: (_) => const BulkExcelScreen()),
-              ),
-            ),
           ),
           if (rejectedByAccCount > 0) ...[
             const SizedBox(height: 10),
@@ -9479,6 +9492,1691 @@ class _BulkExcelScreenState extends State<BulkExcelScreen> {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+
+// ==================== ADMIN DELETE USER ENTRIES DASHBOARD TAB ====================
+class AdminDeleteEntriesTab extends StatefulWidget {
+  const AdminDeleteEntriesTab({super.key});
+
+  @override
+  State<AdminDeleteEntriesTab> createState() => _AdminDeleteEntriesTabState();
+}
+
+class _AdminDeleteEntriesTabState extends State<AdminDeleteEntriesTab> {
+  bool _showDeletedArchive = false;
+  String _statusFilter = 'All';
+  String _searchQuery = '';
+  final Set<String> _selectedIds = <String>{};
+  bool _busy = false;
+
+  Future<void> _deleteEntries(
+    List<QueryDocumentSnapshot> targetDocs, {
+    required String reason,
+  }) async {
+    setState(() => _busy = true);
+    try {
+      final adminEmail = FirebaseAuth.instance.currentUser?.email ??
+          FirebaseAuth.instance.currentUser?.uid ??
+          'admin';
+      final db = FirebaseFirestore.instance;
+
+      for (int i = 0; i < targetDocs.length; i += 200) {
+        final chunk = targetDocs.sublist(
+          i,
+          (i + 200).clamp(0, targetDocs.length),
+        );
+        final batch = db.batch();
+        for (final doc in chunk) {
+          final original = doc.data() as ExpenseRecord;
+          batch.set(db.collection('deleted_expenses').doc(doc.id), {
+            'originalId': doc.id,
+            'originalData': original,
+            'title': original['title'] ?? '',
+            'userName': original['userName'] ?? '',
+            'department': original['department'] ?? '',
+            'category': original['category'] ?? '',
+            'amount': original['amount'] ?? 0,
+            'status': original['status'] ?? '',
+            'deletedBy': adminEmail,
+            'deleteReason': reason,
+            'deletedAt': FieldValue.serverTimestamp(),
+          });
+          batch.delete(doc.reference);
+        }
+        await batch.commit();
+      }
+
+      if (mounted) {
+        setState(() => _selectedIds.clear());
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Deleted ${targetDocs.length} entry(s). Archived safely in Deleted Archive for recovery.',
+            ),
+            backgroundColor: Colors.green,
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Delete error: $e'),
+            backgroundColor: Colors.red,
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _confirmDeleteDialog(
+      List<QueryDocumentSnapshot> targetDocs) async {
+    if (targetDocs.isEmpty) return;
+    final reasonCtrl = TextEditingController();
+    final isBulk = targetDocs.length > 1;
+    final first = targetDocs.first.data() as ExpenseRecord;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Row(
+          children: [
+            const Icon(Icons.delete_forever, color: Colors.red),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(isBulk
+                  ? 'Delete ${targetDocs.length} Entries?'
+                  : 'Delete Expense Entry?'),
+            ),
+          ],
+        ),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                isBulk
+                    ? 'You are about to delete ${targetDocs.length} selected user expense entries (including approved/pending records).'
+                    : 'Entry: "${first['title']}" — Rs.${first['amount']}\nBy: ${first['userName']} (${first['department']})\nStatus: ${_formatStatusText((first['status'] ?? '').toString())}',
+                style: const TextStyle(fontSize: 13),
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                'A safety copy will be stored in Deleted Archive so you can restore it later if needed.',
+                style: TextStyle(fontSize: 11.5, color: Colors.black54),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: reasonCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Delete Reason (Optional)',
+                  hintText: 'e.g., Duplicate claim, entered by mistake',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton.icon(
+            style: FilledButton.styleFrom(backgroundColor: Colors.red),
+            onPressed: () => Navigator.pop(ctx, true),
+            icon: const Icon(Icons.delete, size: 17),
+            label: Text(isBulk ? 'Delete All' : 'Delete Entry'),
+          ),
+        ],
+      ),
+    );
+
+    final reason = reasonCtrl.text.trim();
+    reasonCtrl.dispose();
+    if (confirmed == true) {
+      await _deleteEntries(targetDocs, reason: reason);
+    }
+  }
+
+  Future<void> _restoreArchivedEntry(DocumentSnapshot archiveDoc) async {
+    setState(() => _busy = true);
+    try {
+      final data = archiveDoc.data() as ExpenseRecord;
+      final original = data['originalData'] as Map<String, dynamic>?;
+      final originalId = (data['originalId'] ?? archiveDoc.id).toString();
+      if (original == null) {
+        throw Exception('Original entry payload is missing.');
+      }
+      final db = FirebaseFirestore.instance;
+      final batch = db.batch();
+      batch.set(db.collection('expenses').doc(originalId), original);
+      batch.delete(archiveDoc.reference);
+      await batch.commit();
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Expense entry restored successfully!'),
+            backgroundColor: Colors.green,
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+              content: Text('Restore error: $e'), backgroundColor: Colors.red),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _permanentlyPurgeArchive(DocumentSnapshot archiveDoc) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Permanently Purge Entry?'),
+        content: const Text(
+          'This will permanently remove the entry from Deleted Archive. It can only be recovered from a Backup file afterward.',
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel')),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Colors.red),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Purge Forever'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    await archiveDoc.reference.delete();
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Entry permanently purged from archive.')),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
+          child: SegmentedButton<bool>(
+            showSelectedIcon: false,
+            segments: const [
+              ButtonSegment(
+                value: false,
+                label: Text('Active Entries'),
+                icon: Icon(Icons.delete_sweep_outlined, size: 17),
+              ),
+              ButtonSegment(
+                value: true,
+                label: Text('Deleted Archive'),
+                icon: Icon(Icons.restore_from_trash, size: 17),
+              ),
+            ],
+            selected: {_showDeletedArchive},
+            onSelectionChanged: (s) => setState(() {
+              _showDeletedArchive = s.first;
+              _selectedIds.clear();
+            }),
+          ),
+        ),
+        if (_busy) const LinearProgressIndicator(),
+        Expanded(
+          child: _showDeletedArchive
+              ? _buildDeletedArchiveView()
+              : _buildActiveDeleteView(),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildActiveDeleteView() {
+    return StreamBuilder<QuerySnapshot>(
+      stream: FirebaseFirestore.instance
+          .collection('expenses')
+          .orderBy('createdAt', descending: true)
+          .snapshots(),
+      builder: (context, snap) {
+        if (!snap.hasData) {
+          return const Center(child: CircularProgressIndicator());
+        }
+        final allDocs = snap.data!.docs;
+        int pendingCnt = 0;
+        int approvedCnt = 0;
+        for (final doc in allDocs) {
+          final st = ((doc.data() as ExpenseRecord)['status'] ?? '').toString();
+          if (st == 'pending_admin') pendingCnt++;
+          if (st == 'approved_admin') approvedCnt++;
+        }
+
+        final visibleDocs = allDocs.where((doc) {
+          final d = doc.data() as ExpenseRecord;
+          if (_statusFilter != 'All' && d['status'] != _statusFilter) {
+            return false;
+          }
+          if (_searchQuery.trim().isNotEmpty) {
+            final q = _searchQuery.toLowerCase();
+            final hay =
+                '${d['title']} ${d['userName']} ${d['department']} ${d['category']} ${d['billNo']}'
+                    .toLowerCase();
+            if (!hay.contains(q)) return false;
+          }
+          return true;
+        }).toList();
+
+        final selectedDocs =
+            visibleDocs.where((d) => _selectedIds.contains(d.id)).toList();
+
+        return Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: Column(
+            children: [
+              Card(
+                color: Colors.red.shade50,
+                elevation: 0,
+                child: Padding(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.admin_panel_settings,
+                          color: Colors.red, size: 20),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          'Pending: $pendingCnt • Approved: $approvedCnt • Total: ${allDocs.length}',
+                          style: const TextStyle(
+                              fontWeight: FontWeight.bold, fontSize: 12.5),
+                        ),
+                      ),
+                      if (selectedDocs.isNotEmpty)
+                        FilledButton.icon(
+                          style: FilledButton.styleFrom(
+                            backgroundColor: Colors.red,
+                            padding: const EdgeInsets.symmetric(horizontal: 10),
+                          ),
+                          onPressed: _busy
+                              ? null
+                              : () => _confirmDeleteDialog(selectedDocs),
+                          icon: const Icon(Icons.delete, size: 16),
+                          label: Text('Delete (${selectedDocs.length})',
+                              style: const TextStyle(fontSize: 12)),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 6),
+              Row(
+                children: [
+                  Expanded(
+                    flex: 3,
+                    child: TextField(
+                      decoration: const InputDecoration(
+                        hintText: 'Search user, title, dept, bill...',
+                        prefixIcon: Icon(Icons.search),
+                        isDense: true,
+                        filled: true,
+                        fillColor: Colors.white,
+                        border: OutlineInputBorder(),
+                      ),
+                      onChanged: (v) => setState(() => _searchQuery = v),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    flex: 2,
+                    child: DropdownButtonFormField<String>(
+                      value: _statusFilter,
+                      isDense: true,
+                      decoration: const InputDecoration(
+                        filled: true,
+                        fillColor: Colors.white,
+                        border: OutlineInputBorder(),
+                      ),
+                      items: const [
+                        DropdownMenuItem(value: 'All', child: Text('All')),
+                        DropdownMenuItem(
+                            value: 'pending_admin', child: Text('Pending')),
+                        DropdownMenuItem(
+                            value: 'approved_admin', child: Text('Approved')),
+                        DropdownMenuItem(value: 'paid', child: Text('Paid')),
+                        DropdownMenuItem(
+                            value: 'rejected_accountant',
+                            child: Text('Acc Rejected')),
+                        DropdownMenuItem(
+                            value: 'rejected', child: Text('Admin Rejected')),
+                      ],
+                      onChanged: (v) => setState(() {
+                        _statusFilter = v ?? 'All';
+                        _selectedIds.clear();
+                      }),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Expanded(
+                child: visibleDocs.isEmpty
+                    ? const Center(
+                        child: Text('No entries found matching this filter.'),
+                      )
+                    : ListView.builder(
+                        itemCount: visibleDocs.length,
+                        itemBuilder: (context, i) {
+                          final doc = visibleDocs[i];
+                          final d = doc.data() as ExpenseRecord;
+                          final ts = d['createdAt'] as Timestamp?;
+                          final status = (d['status'] ?? '').toString();
+                          final isSelected = _selectedIds.contains(doc.id);
+
+                          return Card(
+                            margin: const EdgeInsets.symmetric(vertical: 4),
+                            child: ListTile(
+                              leading: Checkbox(
+                                value: isSelected,
+                                onChanged: (v) {
+                                  setState(() {
+                                    if (v == true) {
+                                      _selectedIds.add(doc.id);
+                                    } else {
+                                      _selectedIds.remove(doc.id);
+                                    }
+                                  });
+                                },
+                              ),
+                              title: Text(
+                                '${d['title']} - Rs.${d['amount']}',
+                                style: const TextStyle(
+                                    fontWeight: FontWeight.bold, fontSize: 14),
+                              ),
+                              subtitle: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    '${d['userName']} (${d['department']}) • ${d['category'] ?? ''}',
+                                    style: const TextStyle(fontSize: 12),
+                                  ),
+                                  const SizedBox(height: 3),
+                                  Row(
+                                    children: [
+                                      buildStatusBadge(status),
+                                      const SizedBox(width: 6),
+                                      Expanded(
+                                        child: Text(
+                                          formatDateTime(ts),
+                                          style: const TextStyle(
+                                              fontSize: 11,
+                                              color: Colors.black54),
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                              ),
+                              trailing: IconButton(
+                                icon: const Icon(Icons.delete_outline,
+                                    color: Colors.red),
+                                tooltip: 'Delete Entry',
+                                onPressed: _busy
+                                    ? null
+                                    : () => _confirmDeleteDialog([doc]),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildDeletedArchiveView() {
+    return StreamBuilder<QuerySnapshot>(
+      stream: FirebaseFirestore.instance
+          .collection('deleted_expenses')
+          .orderBy('deletedAt', descending: true)
+          .snapshots(),
+      builder: (context, snap) {
+        if (!snap.hasData) {
+          return const Center(child: CircularProgressIndicator());
+        }
+        final docs = snap.data!.docs;
+        if (docs.isEmpty) {
+          return const Center(
+            child: Text('Deleted Archive is empty.'),
+          );
+        }
+        return ListView.builder(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          itemCount: docs.length,
+          itemBuilder: (context, i) {
+            final doc = docs[i];
+            final d = doc.data() as ExpenseRecord;
+            final delTs = d['deletedAt'] as Timestamp?;
+            final reason = (d['deleteReason'] ?? '').toString();
+            return Card(
+              margin: const EdgeInsets.symmetric(vertical: 4),
+              child: ListTile(
+                leading: const CircleAvatar(
+                  backgroundColor: Color(0xFFFFEBEE),
+                  child: Icon(Icons.restore_from_trash, color: Colors.red),
+                ),
+                title: Text(
+                  '${d['title']} - Rs.${d['amount']}',
+                  style: const TextStyle(
+                      fontWeight: FontWeight.bold, fontSize: 14),
+                ),
+                subtitle: Text(
+                  '${d['userName']} (${d['department']}) • Deleted by ${d['deletedBy'] ?? 'admin'}\n'
+                  '${formatDateTime(delTs)}${reason.isNotEmpty ? ' • Reason: $reason' : ''}',
+                  style: const TextStyle(fontSize: 11.5),
+                ),
+                isThreeLine: true,
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    IconButton(
+                      icon: const Icon(Icons.restore, color: Colors.green),
+                      tooltip: 'Restore Entry',
+                      onPressed:
+                          _busy ? null : () => _restoreArchivedEntry(doc),
+                    ),
+                    IconButton(
+                      icon:
+                          const Icon(Icons.delete_forever, color: Colors.red),
+                      tooltip: 'Purge Permanently',
+                      onPressed:
+                          _busy ? null : () => _permanentlyPurgeArchive(doc),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+}
+
+// ==================== AUTOMATIC & MANUAL DAILY INCREMENTAL BACKUP ENGINE ====================
+class BackupRecordMeta {
+  final String id;
+  final String type; // 'full' or 'incremental'
+  final String trigger; // 'auto' or 'manual'
+  final int createdAtMs;
+  final String dateKey;
+  final String fileName;
+  final String baseBackupId;
+  final String parentBackupId;
+  final int upsertedCount;
+  final int deletedCount;
+  final int totalDocs;
+  final int sizeBytes;
+
+  const BackupRecordMeta({
+    required this.id,
+    required this.type,
+    required this.trigger,
+    required this.createdAtMs,
+    required this.dateKey,
+    required this.fileName,
+    required this.baseBackupId,
+    required this.parentBackupId,
+    required this.upsertedCount,
+    required this.deletedCount,
+    required this.totalDocs,
+    required this.sizeBytes,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'type': type,
+        'trigger': trigger,
+        'createdAtMs': createdAtMs,
+        'dateKey': dateKey,
+        'fileName': fileName,
+        'baseBackupId': baseBackupId,
+        'parentBackupId': parentBackupId,
+        'upsertedCount': upsertedCount,
+        'deletedCount': deletedCount,
+        'totalDocs': totalDocs,
+        'sizeBytes': sizeBytes,
+      };
+
+  factory BackupRecordMeta.fromJson(Map<String, dynamic> m) => BackupRecordMeta(
+        id: (m['id'] ?? '').toString(),
+        type: (m['type'] ?? 'full').toString(),
+        trigger: (m['trigger'] ?? 'manual').toString(),
+        createdAtMs: ((m['createdAtMs'] ?? 0) as num).toInt(),
+        dateKey: (m['dateKey'] ?? '').toString(),
+        fileName: (m['fileName'] ?? '').toString(),
+        baseBackupId: (m['baseBackupId'] ?? '').toString(),
+        parentBackupId: (m['parentBackupId'] ?? '').toString(),
+        upsertedCount: ((m['upsertedCount'] ?? 0) as num).toInt(),
+        deletedCount: ((m['deletedCount'] ?? 0) as num).toInt(),
+        totalDocs: ((m['totalDocs'] ?? 0) as num).toInt(),
+        sizeBytes: ((m['sizeBytes'] ?? 0) as num).toInt(),
+      );
+}
+
+class BackupManifest {
+  bool autoEnabled;
+  String lastBackupDate;
+  int lastBackupAtMs;
+  String lastBackupId;
+  String baseBackupId;
+  Map<String, Map<String, String>> docHashes;
+  List<BackupRecordMeta> history;
+
+  BackupManifest({
+    this.autoEnabled = true,
+    this.lastBackupDate = '',
+    this.lastBackupAtMs = 0,
+    this.lastBackupId = '',
+    this.baseBackupId = '',
+    Map<String, Map<String, String>>? docHashes,
+    List<BackupRecordMeta>? history,
+  })  : docHashes = docHashes ?? <String, Map<String, String>>{},
+        history = history ?? <BackupRecordMeta>[];
+
+  Map<String, dynamic> toJson() => {
+        'autoEnabled': autoEnabled,
+        'lastBackupDate': lastBackupDate,
+        'lastBackupAtMs': lastBackupAtMs,
+        'lastBackupId': lastBackupId,
+        'baseBackupId': baseBackupId,
+        'docHashes': docHashes,
+        'history': history.map((e) => e.toJson()).toList(),
+      };
+
+  factory BackupManifest.fromJson(Map<String, dynamic> m) {
+    final rawHashes = (m['docHashes'] as Map<String, dynamic>?) ?? {};
+    final parsedHashes = <String, Map<String, String>>{};
+    rawHashes.forEach((col, mapVal) {
+      if (mapVal is Map) {
+        parsedHashes[col] = mapVal.map(
+          (k, v) => MapEntry(k.toString(), v.toString()),
+        );
+      }
+    });
+    final rawHist = (m['history'] as List<dynamic>?) ?? <dynamic>[];
+    return BackupManifest(
+      autoEnabled: m['autoEnabled'] != false,
+      lastBackupDate: (m['lastBackupDate'] ?? '').toString(),
+      lastBackupAtMs: ((m['lastBackupAtMs'] ?? 0) as num).toInt(),
+      lastBackupId: (m['lastBackupId'] ?? '').toString(),
+      baseBackupId: (m['baseBackupId'] ?? '').toString(),
+      docHashes: parsedHashes,
+      history: rawHist
+          .whereType<Map<String, dynamic>>()
+          .map(BackupRecordMeta.fromJson)
+          .toList(),
+    );
+  }
+}
+
+class RestoreSummary {
+  int upsertedDocs = 0;
+  int deletedDocs = 0;
+  int filesReplayed = 0;
+}
+
+class AppBackupService {
+  static const List<String> backedUpCollections = <String>[
+    'departments',
+    'categories',
+    'users',
+    'expenses',
+    'app_config',
+    'login_logs',
+  ];
+
+  static bool _autoRunInProgress = false;
+
+  static Future<Directory> getBackupDirectory() async {
+    Directory? baseDir;
+    try {
+      baseDir = await getExternalStorageDirectory();
+    } catch (_) {}
+    baseDir ??= await getApplicationDocumentsDirectory();
+    final dir = Directory('${baseDir.path}/RPAM_Backups');
+    if (!await dir.exists()) {
+      await dir.create(recursive: true);
+    }
+    return dir;
+  }
+
+  static dynamic _serializeValue(dynamic value) {
+    if (value is Timestamp) {
+      return {'__type': 'timestamp', 'ms': value.millisecondsSinceEpoch};
+    }
+    if (value is DateTime) {
+      return {'__type': 'timestamp', 'ms': value.millisecondsSinceEpoch};
+    }
+    if (value is Map) {
+      final out = <String, dynamic>{};
+      final keys = value.keys.map((k) => k.toString()).toList()..sort();
+      for (final k in keys) {
+        out[k] = _serializeValue(value[k]);
+      }
+      return out;
+    }
+    if (value is List) {
+      return value.map(_serializeValue).toList();
+    }
+    return value;
+  }
+
+  static dynamic _deserializeValue(dynamic value) {
+    if (value is Map) {
+      if (value['__type'] == 'timestamp' && value['ms'] is num) {
+        return Timestamp.fromMillisecondsSinceEpoch(
+            (value['ms'] as num).toInt());
+      }
+      final out = <String, dynamic>{};
+      value.forEach((k, v) {
+        out[k.toString()] = _deserializeValue(v);
+      });
+      return out;
+    }
+    if (value is List) {
+      return value.map(_deserializeValue).toList();
+    }
+    return value;
+  }
+
+  static String _fingerprintDoc(Map<String, dynamic> serialized) {
+    final raw = json.encode(serialized);
+    int hash = 0x811c9dc5;
+    for (int i = 0; i < raw.length; i++) {
+      hash ^= raw.codeUnitAt(i);
+      hash = (hash * 0x01000193) & 0x7fffffff;
+    }
+    return '${raw.length}_${hash.toRadixString(16)}';
+  }
+
+  static Future<BackupManifest> loadManifest() async {
+    try {
+      final dir = await getBackupDirectory();
+      final f = File('${dir.path}/backup_manifest.json');
+      if (await f.exists()) {
+        final decoded = json.decode(await f.readAsString());
+        if (decoded is Map<String, dynamic>) {
+          return BackupManifest.fromJson(decoded);
+        }
+      }
+    } catch (_) {}
+    return BackupManifest();
+  }
+
+  static Future<void> saveManifest(BackupManifest manifest) async {
+    final dir = await getBackupDirectory();
+    final f = File('${dir.path}/backup_manifest.json');
+    await f.writeAsString(json.encode(manifest.toJson()), flush: true);
+  }
+
+  static Future<void> setAutoDailyEnabled(bool enabled) async {
+    final manifest = await loadManifest();
+    manifest.autoEnabled = enabled;
+    await saveManifest(manifest);
+  }
+
+  static Future<BackupRecordMeta?> runAutoDailyBackupIfDue() async {
+    if (_autoRunInProgress) return null;
+    if (FirebaseAuth.instance.currentUser == null) return null;
+    _autoRunInProgress = true;
+    try {
+      final manifest = await loadManifest();
+      if (!manifest.autoEnabled) return null;
+      final todayKey = DateFormat('yyyy-MM-dd').format(DateTime.now());
+      if (manifest.lastBackupDate == todayKey) return null;
+      return await createBackup(forceFull: false, trigger: 'auto');
+    } catch (_) {
+      return null;
+    } finally {
+      _autoRunInProgress = false;
+    }
+  }
+
+  static Future<BackupRecordMeta> createBackup({
+    required bool forceFull,
+    String trigger = 'manual',
+    void Function(String status)? onProgress,
+  }) async {
+    final manifest = await loadManifest();
+    final dir = await getBackupDirectory();
+    final now = DateTime.now();
+    final dateKey = DateFormat('yyyy-MM-dd').format(now);
+    final stamp = DateFormat('yyyyMMdd_HHmmss').format(now);
+
+    // Ensure a valid base FULL backup exists locally before creating an incremental delta
+    bool baseExists = false;
+    if (!forceFull && manifest.baseBackupId.isNotEmpty) {
+      final baseMeta = manifest.history.where((h) => h.id == manifest.baseBackupId);
+      if (baseMeta.isNotEmpty) {
+        final baseFile = File('${dir.path}/${baseMeta.first.fileName}');
+        baseExists = await baseFile.exists();
+      }
+    }
+    final bool isFull = forceFull || !baseExists || manifest.docHashes.isEmpty;
+
+    final String backupId = '${isFull ? 'FULL' : 'INC'}_$stamp';
+    final String fileName = 'RPAM_Backup_$backupId.json';
+    final String baseId = isFull ? backupId : manifest.baseBackupId;
+    final String parentId = isFull ? '' : manifest.lastBackupId;
+
+    final Map<String, Map<String, dynamic>> upserted = {};
+    final Map<String, List<String>> deleted = {};
+    final Map<String, Map<String, String>> newHashes = {};
+    int upsertedCount = 0;
+    int deletedCount = 0;
+    int totalDocs = 0;
+
+    final db = FirebaseFirestore.instance;
+    for (final col in backedUpCollections) {
+      onProgress?.call('Backing up "$col"...');
+      final snap = await db.collection(col).get();
+      final prevColHashes = manifest.docHashes[col] ?? <String, String>{};
+      final currentColHashes = <String, String>{};
+      final colUpserts = <String, dynamic>{};
+
+      for (final doc in snap.docs) {
+        totalDocs++;
+        final serialized =
+            _serializeValue(doc.data()) as Map<String, dynamic>;
+        final fp = _fingerprintDoc(serialized);
+        currentColHashes[doc.id] = fp;
+        if (isFull || prevColHashes[doc.id] != fp) {
+          colUpserts[doc.id] = serialized;
+          upsertedCount++;
+        }
+      }
+
+      final colDeleted = <String>[];
+      if (!isFull) {
+        for (final prevId in prevColHashes.keys) {
+          if (!currentColHashes.containsKey(prevId)) {
+            colDeleted.add(prevId);
+            deletedCount++;
+          }
+        }
+      }
+
+      if (colUpserts.isNotEmpty) upserted[col] = colUpserts;
+      if (colDeleted.isNotEmpty) deleted[col] = colDeleted;
+      newHashes[col] = currentColHashes;
+    }
+
+    final payload = <String, dynamic>{
+      'formatVersion': 1,
+      'app': 'RPAM MANAGER',
+      'backupId': backupId,
+      'type': isFull ? 'full' : 'incremental',
+      'trigger': trigger,
+      'dateKey': dateKey,
+      'createdAtMs': now.millisecondsSinceEpoch,
+      'createdBy': FirebaseAuth.instance.currentUser?.email ?? 'admin',
+      'baseBackupId': baseId,
+      'parentBackupId': parentId,
+      'upsertedCount': upsertedCount,
+      'deletedCount': deletedCount,
+      'totalDocs': totalDocs,
+      'upserted': upserted,
+      'deleted': deleted,
+    };
+
+    onProgress?.call('Saving backup snapshot...');
+    final encoded = json.encode(payload);
+    final file = File('${dir.path}/$fileName');
+    await file.writeAsString(encoded, flush: true);
+    final sizeBytes = await file.length();
+
+    final meta = BackupRecordMeta(
+      id: backupId,
+      type: isFull ? 'full' : 'incremental',
+      trigger: trigger,
+      createdAtMs: now.millisecondsSinceEpoch,
+      dateKey: dateKey,
+      fileName: fileName,
+      baseBackupId: baseId,
+      parentBackupId: parentId,
+      upsertedCount: upsertedCount,
+      deletedCount: deletedCount,
+      totalDocs: totalDocs,
+      sizeBytes: sizeBytes,
+    );
+
+    manifest.lastBackupDate = dateKey;
+    manifest.lastBackupAtMs = now.millisecondsSinceEpoch;
+    manifest.lastBackupId = backupId;
+    manifest.baseBackupId = baseId;
+    manifest.docHashes = newHashes;
+    manifest.history.add(meta);
+    if (manifest.history.length > 60) {
+      manifest.history = manifest.history.sublist(manifest.history.length - 60);
+    }
+    await saveManifest(manifest);
+
+    // Sync metadata (+ compact payload when < 650 KB) to Firestore cloud backup log
+    try {
+      final cloudDoc = <String, dynamic>{
+        ...meta.toJson(),
+        'createdBy': FirebaseAuth.instance.currentUser?.email ?? 'admin',
+        'createdAt': FieldValue.serverTimestamp(),
+        'hasCloudPayload': encoded.length < 650000,
+        if (encoded.length < 650000) 'payloadJson': encoded,
+      };
+      await db.collection('app_backups').doc(backupId).set(cloudDoc);
+    } catch (_) {}
+
+    return meta;
+  }
+
+  static Future<void> _applyPayloadToFirestore(
+    Map<String, dynamic> payload,
+    RestoreSummary summary, {
+    required bool applyDeletions,
+    void Function(String status)? onProgress,
+  }) async {
+    final db = FirebaseFirestore.instance;
+    final upserted = (payload['upserted'] as Map<String, dynamic>?) ?? {};
+    final deleted = (payload['deleted'] as Map<String, dynamic>?) ?? {};
+
+    final ops = <void Function(WriteBatch)>[];
+
+    upserted.forEach((col, docsMap) {
+      if (!backedUpCollections.contains(col) || docsMap is! Map) return;
+      docsMap.forEach((docId, rawDoc) {
+        if (rawDoc is! Map) return;
+        final restoredMap = _deserializeValue(rawDoc) as Map<String, dynamic>;
+        ops.add((batch) {
+          batch.set(
+            db.collection(col).doc(docId.toString()),
+            restoredMap,
+            SetOptions(merge: true),
+          );
+        });
+        summary.upsertedDocs++;
+      });
+    });
+
+    if (applyDeletions) {
+      deleted.forEach((col, idsList) {
+        if (!backedUpCollections.contains(col) || idsList is! List) return;
+        for (final id in idsList) {
+          ops.add((batch) {
+            batch.delete(db.collection(col).doc(id.toString()));
+          });
+          summary.deletedDocs++;
+        }
+      });
+    }
+
+    for (int i = 0; i < ops.length; i += 400) {
+      final end = (i + 400).clamp(0, ops.length);
+      onProgress?.call('Restoring records ($end / ${ops.length})...');
+      final batch = db.batch();
+      for (int j = i; j < end; j++) {
+        ops[j](batch);
+      }
+      await batch.commit();
+    }
+    summary.filesReplayed++;
+  }
+
+  static Future<RestoreSummary> restoreFromLocalHistory(
+    BackupRecordMeta target, {
+    required bool applyDeletions,
+    void Function(String status)? onProgress,
+  }) async {
+    final manifest = await loadManifest();
+    final dir = await getBackupDirectory();
+    final summary = RestoreSummary();
+
+    // Build chronological chain: base FULL + all INCREMENTAL backups up to target
+    final List<BackupRecordMeta> chain = [];
+    if (target.type == 'full') {
+      chain.add(target);
+    } else {
+      final matching = manifest.history
+          .where((h) =>
+              h.baseBackupId == target.baseBackupId &&
+              h.createdAtMs <= target.createdAtMs)
+          .toList()
+        ..sort((a, b) => a.createdAtMs.compareTo(b.createdAtMs));
+      if (matching.isEmpty) {
+        chain.add(target);
+      } else {
+        chain.addAll(matching);
+      }
+    }
+
+    for (int i = 0; i < chain.length; i++) {
+      final step = chain[i];
+      onProgress?.call(
+          'Replaying backup ${i + 1}/${chain.length} (${step.id})...');
+      final f = File('${dir.path}/${step.fileName}');
+      if (!await f.exists()) {
+        throw Exception('Backup file missing: ${step.fileName}');
+      }
+      final payload = json.decode(await f.readAsString()) as Map<String, dynamic>;
+      await _applyPayloadToFirestore(
+        payload,
+        summary,
+        applyDeletions: applyDeletions,
+        onProgress: onProgress,
+      );
+    }
+    return summary;
+  }
+
+  static Future<RestoreSummary> restoreFromJsonString(
+    String rawJson, {
+    required bool applyDeletions,
+    void Function(String status)? onProgress,
+  }) async {
+    final decoded = json.decode(rawJson);
+    if (decoded is! Map<String, dynamic> || !decoded.containsKey('upserted')) {
+      throw Exception('Invalid RPAM backup JSON file format.');
+    }
+    final summary = RestoreSummary();
+    await _applyPayloadToFirestore(
+      decoded,
+      summary,
+      applyDeletions: applyDeletions,
+      onProgress: onProgress,
+    );
+    return summary;
+  }
+
+  static Future<File> getLocalBackupFile(BackupRecordMeta meta) async {
+    final dir = await getBackupDirectory();
+    return File('${dir.path}/${meta.fileName}');
+  }
+
+  static Future<void> deleteLocalBackup(BackupRecordMeta meta) async {
+    final manifest = await loadManifest();
+    final dir = await getBackupDirectory();
+    final f = File('${dir.path}/${meta.fileName}');
+    if (await f.exists()) {
+      await f.delete();
+    }
+    manifest.history.removeWhere((h) => h.id == meta.id);
+    if (manifest.baseBackupId == meta.id) {
+      manifest.baseBackupId = '';
+      manifest.docHashes.clear();
+    }
+    await saveManifest(manifest);
+  }
+}
+
+// ==================== ADMIN BACKUP & RESTORE DASHBOARD TAB ====================
+class AdminBackupRestoreTab extends StatefulWidget {
+  const AdminBackupRestoreTab({super.key});
+
+  @override
+  State<AdminBackupRestoreTab> createState() => _AdminBackupRestoreTabState();
+}
+
+class _AdminBackupRestoreTabState extends State<AdminBackupRestoreTab> {
+  BackupManifest? _manifest;
+  bool _loading = true;
+  bool _busy = false;
+  String _statusText = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _reloadManifest();
+  }
+
+  Future<void> _reloadManifest() async {
+    final m = await AppBackupService.loadManifest();
+    if (mounted) {
+      setState(() {
+        _manifest = m;
+        _loading = false;
+      });
+    }
+  }
+
+  Future<void> _runManualBackup({required bool forceFull}) async {
+    setState(() {
+      _busy = true;
+      _statusText = forceFull
+          ? 'Starting full backup...'
+          : 'Starting daily incremental backup...';
+    });
+    try {
+      final meta = await AppBackupService.createBackup(
+        forceFull: forceFull,
+        trigger: 'manual',
+        onProgress: (s) {
+          if (mounted) setState(() => _statusText = s);
+        },
+      );
+      await _reloadManifest();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              '${meta.type.toUpperCase()} backup saved (${meta.upsertedCount} changed/new, ${meta.deletedCount} deleted).',
+            ),
+            backgroundColor: Colors.green,
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+              content: Text('Backup error: $e'), backgroundColor: Colors.red),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _statusText = '';
+        });
+      }
+    }
+  }
+
+  Future<bool?> _askRestoreModeDialog(String label) {
+    bool applyDeletions = false;
+    return showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: const Row(
+            children: [
+              Icon(Icons.restore, color: Color(0xFF00695C)),
+              SizedBox(width: 8),
+              Expanded(child: Text('Restore Backup')),
+            ],
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Restore app data from "$label"?\n\nAll departments, categories, users, expenses, and settings in this snapshot will be restored to Firestore.',
+                style: const TextStyle(fontSize: 13),
+              ),
+              const SizedBox(height: 10),
+              CheckboxListTile(
+                value: applyDeletions,
+                contentPadding: EdgeInsets.zero,
+                controlAffinity: ListTileControlAffinity.leading,
+                dense: true,
+                title: const Text(
+                  'Also replay deletions (Exact Point-in-Time)',
+                  style: TextStyle(fontSize: 12.5),
+                ),
+                subtitle: const Text(
+                  'Leave unchecked for Safe Merge Restore (keeps newer records).',
+                  style: TextStyle(fontSize: 11),
+                ),
+                onChanged: (v) =>
+                    setDialogState(() => applyDeletions = v ?? false),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, null),
+              child: const Text('Cancel'),
+            ),
+            FilledButton.icon(
+              onPressed: () => Navigator.pop(ctx, applyDeletions),
+              icon: const Icon(Icons.restore, size: 17),
+              label: const Text('Restore Now'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _restoreLocal(BackupRecordMeta meta) async {
+    final applyDel = await _askRestoreModeDialog(meta.id);
+    if (applyDel == null) return;
+    setState(() {
+      _busy = true;
+      _statusText = 'Restoring ${meta.id}...';
+    });
+    try {
+      final summary = await AppBackupService.restoreFromLocalHistory(
+        meta,
+        applyDeletions: applyDel,
+        onProgress: (s) {
+          if (mounted) setState(() => _statusText = s);
+        },
+      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Restore complete: ${summary.upsertedDocs} docs restored, ${summary.deletedDocs} deletions replayed (${summary.filesReplayed} snapshot(s)).',
+            ),
+            backgroundColor: Colors.green,
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+              content: Text('Restore failed: $e'), backgroundColor: Colors.red),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _statusText = '';
+        });
+      }
+    }
+  }
+
+  Future<void> _restoreFromExternalFile() async {
+    try {
+      final result = await FilePicker.platform.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: ['json'],
+        withData: true,
+      );
+      if (result == null || result.files.isEmpty) return;
+      final picked = result.files.first;
+      Uint8List? bytes = picked.bytes;
+      if (bytes == null && picked.path != null) {
+        bytes = await File(picked.path!).readAsBytes();
+      }
+      if (bytes == null || bytes.isEmpty) return;
+
+      final applyDel = await _askRestoreModeDialog(picked.name);
+      if (applyDel == null) return;
+
+      setState(() {
+        _busy = true;
+        _statusText = 'Restoring from ${picked.name}...';
+      });
+      final summary = await AppBackupService.restoreFromJsonString(
+        utf8.decode(bytes),
+        applyDeletions: applyDel,
+        onProgress: (s) {
+          if (mounted) setState(() => _statusText = s);
+        },
+      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'External restore complete: ${summary.upsertedDocs} docs restored.',
+            ),
+            backgroundColor: Colors.green,
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+              content: Text('File restore failed: $e'),
+              backgroundColor: Colors.red),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _statusText = '';
+        });
+      }
+    }
+  }
+
+  Future<void> _restoreCloudDoc(DocumentSnapshot doc) async {
+    final d = doc.data() as ExpenseRecord;
+    final payloadJson = (d['payloadJson'] ?? '').toString();
+    if (payloadJson.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+              'This backup exceeds cloud inline limit; restore from local or exported .json file.'),
+        ),
+      );
+      return;
+    }
+    final applyDel = await _askRestoreModeDialog(doc.id);
+    if (applyDel == null) return;
+    setState(() {
+      _busy = true;
+      _statusText = 'Restoring cloud snapshot ${doc.id}...';
+    });
+    try {
+      final summary = await AppBackupService.restoreFromJsonString(
+        payloadJson,
+        applyDeletions: applyDel,
+        onProgress: (s) {
+          if (mounted) setState(() => _statusText = s);
+        },
+      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Cloud restore complete: ${summary.upsertedDocs} docs restored.',
+            ),
+            backgroundColor: Colors.green,
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+              content: Text('Cloud restore error: $e'),
+              backgroundColor: Colors.red),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _statusText = '';
+        });
+      }
+    }
+  }
+
+  Future<void> _shareBackup(BackupRecordMeta meta) async {
+    try {
+      final file = await AppBackupService.getLocalBackupFile(meta);
+      if (!await file.exists()) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Backup file not found on device.')),
+          );
+        }
+        return;
+      }
+      await Share.shareXFiles(
+        [XFile(file.path)],
+        text: 'RPAM MANAGER Backup (${meta.id})',
+      );
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Share error: $e')),
+        );
+      }
+    }
+  }
+
+  String _formatKb(int bytes) {
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_loading || _manifest == null) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    final manifest = _manifest!;
+    final history = manifest.history.reversed.toList();
+    final lastTimeStr = manifest.lastBackupAtMs > 0
+        ? DateFormat('dd MMM yyyy, hh:mm a')
+            .format(DateTime.fromMillisecondsSinceEpoch(manifest.lastBackupAtMs))
+        : 'No backup created yet';
+
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Card(
+            color: const Color(0xFFE0F2F1),
+            elevation: 0,
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      const CircleAvatar(
+                        backgroundColor: Color(0xFF00695C),
+                        child: Icon(Icons.backup_rounded, color: Colors.white),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text(
+                              'Daily Incremental Backup & Restore',
+                              style: TextStyle(
+                                  fontWeight: FontWeight.bold, fontSize: 15),
+                            ),
+                            Text(
+                              'Last Backup: $lastTimeStr',
+                              style: const TextStyle(
+                                  fontSize: 12, color: Colors.black54),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  const Divider(height: 18),
+                  SwitchListTile(
+                    value: manifest.autoEnabled,
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    title: const Text(
+                      'Automatic Daily Incremental Backup',
+                      style:
+                          TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
+                    ),
+                    subtitle: const Text(
+                      'Runs automatically once per day when Admin opens the app (only backs up changed records).',
+                      style: TextStyle(fontSize: 11.5),
+                    ),
+                    onChanged: _busy
+                        ? null
+                        : (v) async {
+                            await AppBackupService.setAutoDailyEnabled(v);
+                            await _reloadManifest();
+                          },
+                  ),
+                ],
+              ),
+            ),
+          ),
+          if (_busy) ...[
+            const SizedBox(height: 8),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      _statusText.isEmpty ? 'Working...' : _statusText,
+                      style: const TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                    const SizedBox(height: 8),
+                    const LinearProgressIndicator(),
+                  ],
+                ),
+              ),
+            ),
+          ],
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: FilledButton.icon(
+                  onPressed:
+                      _busy ? null : () => _runManualBackup(forceFull: false),
+                  icon: const Icon(Icons.bolt_rounded, size: 18),
+                  label: const Text('Incremental Backup',
+                      overflow: TextOverflow.ellipsis),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: FilledButton.tonalIcon(
+                  onPressed:
+                      _busy ? null : () => _runManualBackup(forceFull: true),
+                  icon: const Icon(Icons.save_alt_rounded, size: 18),
+                  label: const Text('Full Backup',
+                      overflow: TextOverflow.ellipsis),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            onPressed: _busy ? null : _restoreFromExternalFile,
+            icon: const Icon(Icons.folder_open_rounded),
+            label: const Text('Restore from External Backup File (.json)'),
+          ),
+          const SizedBox(height: 14),
+          Text(
+            'Local Backup Snapshots (${history.length})',
+            style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+          ),
+          const SizedBox(height: 6),
+          if (history.isEmpty)
+            const Card(
+              child: Padding(
+                padding: EdgeInsets.all(18),
+                child: Center(
+                  child: Text(
+                    'No local backup snapshots yet. Tap "Incremental Backup" or "Full Backup" to create your first restore point.',
+                    textAlign: TextAlign.center,
+                  ),
+                ),
+              ),
+            )
+          else
+            ListView.builder(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              itemCount: history.length,
+              itemBuilder: (context, i) {
+                final m = history[i];
+                final isFull = m.type == 'full';
+                final dt = DateFormat('dd MMM yyyy, hh:mm a')
+                    .format(DateTime.fromMillisecondsSinceEpoch(m.createdAtMs));
+                return Card(
+                  margin: const EdgeInsets.symmetric(vertical: 4),
+                  child: Padding(
+                    padding: const EdgeInsets.all(10),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 7, vertical: 3),
+                              decoration: BoxDecoration(
+                                color: isFull
+                                    ? Colors.blue.shade100
+                                    : Colors.green.shade100,
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: Text(
+                                isFull ? 'FULL' : 'INCREMENTAL',
+                                style: TextStyle(
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.bold,
+                                  color: isFull
+                                      ? Colors.blue.shade900
+                                      : Colors.green.shade900,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 6, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: Colors.grey.shade200,
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: Text(
+                                m.trigger.toUpperCase(),
+                                style: const TextStyle(
+                                    fontSize: 9.5, fontWeight: FontWeight.w600),
+                              ),
+                            ),
+                            const Spacer(),
+                            Text(
+                              _formatKb(m.sizeBytes),
+                              style: const TextStyle(
+                                  fontSize: 11.5, fontWeight: FontWeight.bold),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          dt,
+                          style: const TextStyle(
+                              fontWeight: FontWeight.bold, fontSize: 13.5),
+                        ),
+                        Text(
+                          '+${m.upsertedCount} saved • -${m.deletedCount} deleted • Total DB docs: ${m.totalDocs}',
+                          style: const TextStyle(
+                              fontSize: 11.5, color: Colors.black54),
+                        ),
+                        const SizedBox(height: 6),
+                        Wrap(
+                          spacing: 6,
+                          children: [
+                            FilledButton.tonalIcon(
+                              style: FilledButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 10, vertical: 4),
+                              ),
+                              onPressed: _busy ? null : () => _restoreLocal(m),
+                              icon: const Icon(Icons.restore, size: 16),
+                              label: const Text('Restore',
+                                  style: TextStyle(fontSize: 12)),
+                            ),
+                            OutlinedButton.icon(
+                              style: OutlinedButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 10, vertical: 4),
+                              ),
+                              onPressed: _busy ? null : () => _shareBackup(m),
+                              icon: const Icon(Icons.share, size: 16),
+                              label: const Text('Export / Share',
+                                  style: TextStyle(fontSize: 12)),
+                            ),
+                            IconButton(
+                              icon: const Icon(Icons.delete_outline,
+                                  color: Colors.red, size: 20),
+                              tooltip: 'Delete Snapshot',
+                              onPressed: _busy
+                                  ? null
+                                  : () async {
+                                      await AppBackupService.deleteLocalBackup(
+                                          m);
+                                      await _reloadManifest();
+                                    },
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+          const SizedBox(height: 14),
+          const Text(
+            'Cloud Backup Snapshots (Cross-Device Recovery)',
+            style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+          ),
+          const SizedBox(height: 6),
+          StreamBuilder<QuerySnapshot>(
+            stream: FirebaseFirestore.instance
+                .collection('app_backups')
+                .orderBy('createdAtMs', descending: true)
+                .limit(15)
+                .snapshots(),
+            builder: (context, snap) {
+              if (!snap.hasData) {
+                return const Center(child: CircularProgressIndicator());
+              }
+              final docs = snap.data!.docs;
+              if (docs.isEmpty) {
+                return const Card(
+                  child: Padding(
+                    padding: EdgeInsets.all(16),
+                    child: Text('No cloud backups recorded yet.'),
+                  ),
+                );
+              }
+              return ListView.builder(
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                itemCount: docs.length,
+                itemBuilder: (context, i) {
+                  final doc = docs[i];
+                  final d = doc.data() as ExpenseRecord;
+                  final ms = ((d['createdAtMs'] ?? 0) as num).toInt();
+                  final dt = ms > 0
+                      ? DateFormat('dd MMM yyyy, hh:mm a')
+                          .format(DateTime.fromMillisecondsSinceEpoch(ms))
+                      : '';
+                  final hasPayload = d['hasCloudPayload'] == true;
+                  return Card(
+                    margin: const EdgeInsets.symmetric(vertical: 3),
+                    child: ListTile(
+                      dense: true,
+                      leading: Icon(
+                        hasPayload
+                            ? Icons.cloud_done_rounded
+                            : Icons.cloud_outlined,
+                        color: hasPayload
+                            ? const Color(0xFF1B5E20)
+                            : Colors.grey,
+                      ),
+                      title: Text(
+                        '${(d['type'] ?? '').toString().toUpperCase()} • $dt',
+                        style: const TextStyle(fontWeight: FontWeight.bold),
+                      ),
+                      subtitle: Text(
+                        '+${d['upsertedCount'] ?? 0} saved • -${d['deletedCount'] ?? 0} deleted • ${_formatKb(((d['sizeBytes'] ?? 0) as num).toInt())} • ${(d['trigger'] ?? '').toString().toUpperCase()}',
+                      ),
+                      trailing: hasPayload
+                          ? TextButton(
+                              onPressed:
+                                  _busy ? null : () => _restoreCloudDoc(doc),
+                              child: const Text('Restore'),
+                            )
+                          : const Text('Local Only',
+                              style:
+                                  TextStyle(fontSize: 11, color: Colors.grey)),
+                    ),
+                  );
+                },
+              );
+            },
+          ),
+        ],
       ),
     );
   }
