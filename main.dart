@@ -34,6 +34,168 @@ final GlobalKey<ScaffoldMessengerState> rootScaffoldMessengerKey =
 final GlobalKey<NavigatorState> rootNavigatorKey = GlobalKey<NavigatorState>();
 
 const Duration appInactivityTimeout = Duration(minutes: 5);
+const String defaultOrgId = 'rpam_purna';
+
+Map<String, dynamic> defaultRpamOrgData() => <String, dynamic>{
+      'orgId': defaultOrgId,
+      'name': 'Ramrao Patil Ayurved Mahavidyalaya & Rugnalaya',
+      'shortName': 'RPAM MANAGER',
+      'trustName': "Shri Baliraja Shikshan Sanstha, Someshwar's",
+      'address': 'BUS STAND ROAD, PURNA-431511 TQ.PURNA DIST. PARBHANI',
+      'contact':
+          'Mob: 7620515721, 8007002174 / Ph: (02452) 254725 / Fax: (02452) 255088',
+      'email': 'rpampp@gmail.com / www.rpayurvedcollege.org',
+      'affiliation':
+          '1) Recognized by NCISM, New Delhi | 2) Affiliated to Maharashtra University of Health Sciences, Nashik',
+      'refNo': 'rpampp',
+      'logoUrl': '',
+      'planType': 'yearly',
+      'isActive': true,
+      'adminCreated': true,
+    };
+
+bool docMatchesOrg(Map<String, dynamic> data, String orgId) {
+  final docOrg = (data['orgId'] ?? '').toString().trim();
+  if (docOrg.isEmpty) return orgId == defaultOrgId;
+  return docOrg == orgId;
+}
+
+class OrganizationSession {
+  static String currentOrgId = defaultOrgId;
+  static Map<String, dynamic> currentOrgData = defaultRpamOrgData();
+
+  static void set(String orgId, Map<String, dynamic> data) {
+    currentOrgId = orgId.trim().isEmpty ? defaultOrgId : orgId.trim();
+    currentOrgData = <String, dynamic>{
+      ...defaultRpamOrgData(),
+      ...data,
+      'orgId': currentOrgId,
+    };
+  }
+
+  static void resetToDefault() {
+    currentOrgId = defaultOrgId;
+    currentOrgData = defaultRpamOrgData();
+  }
+
+  static String get orgName =>
+      (currentOrgData['name'] ?? 'Ramrao Patil Ayurved Mahavidyalaya & Rugnalaya')
+          .toString();
+
+  static String get shortName {
+    final s = (currentOrgData['shortName'] ?? '').toString().trim();
+    return s.isNotEmpty ? s : 'RPAM MANAGER';
+  }
+
+  static String get logoUrl =>
+      (currentOrgData['logoUrl'] ?? '').toString().trim();
+}
+
+class SubscriptionStatus {
+  final bool isActive;
+  final String planType;
+  final DateTime? expiresAt;
+  final bool isExpired;
+  final int daysRemaining;
+  final int hoursRemaining;
+  final bool showCountdownWarning;
+
+  const SubscriptionStatus({
+    required this.isActive,
+    required this.planType,
+    required this.expiresAt,
+    required this.isExpired,
+    required this.daysRemaining,
+    required this.hoursRemaining,
+    required this.showCountdownWarning,
+  });
+
+  factory SubscriptionStatus.fromOrgData(Map<String, dynamic>? data) {
+    if (data == null) {
+      return const SubscriptionStatus(
+        isActive: true,
+        planType: 'yearly',
+        expiresAt: null,
+        isExpired: false,
+        daysRemaining: 365,
+        hoursRemaining: 365 * 24,
+        showCountdownWarning: false,
+      );
+    }
+    final active = data['isActive'] != false;
+    final plan = (data['planType'] ?? 'trial').toString().toLowerCase();
+    final ts = data['subscriptionExpiresAt'] as Timestamp?;
+    final expiry = ts?.toDate();
+    if (expiry == null) {
+      return SubscriptionStatus(
+        isActive: active,
+        planType: plan,
+        expiresAt: null,
+        isExpired: !active,
+        daysRemaining: active ? 365 : 0,
+        hoursRemaining: active ? 365 * 24 : 0,
+        showCountdownWarning: false,
+      );
+    }
+    final diff = expiry.difference(DateTime.now());
+    final expired = !active || diff.inSeconds <= 0;
+    final days = expired ? 0 : ((diff.inSeconds + 86399) ~/ 86400);
+    final hours = expired ? 0 : diff.inHours.clamp(0, 999999);
+    final showWarn = !expired && (days <= 10 || plan == 'trial');
+    return SubscriptionStatus(
+      isActive: active,
+      planType: plan,
+      expiresAt: expiry,
+      isExpired: expired,
+      daysRemaining: days,
+      hoursRemaining: hours,
+      showCountdownWarning: showWarn,
+    );
+  }
+
+  String get countdownHeadline {
+    if (!isActive) {
+      return 'Organization service is suspended. Please renew the app service.';
+    }
+    if (isExpired) {
+      return 'Your subscription has expired! Please renew the app service.';
+    }
+    final dayWord = daysRemaining == 1 ? 'day' : 'days';
+    if (planType == 'trial') {
+      return '1-Day Free Trial: Your subscription expires in $daysRemaining $dayWord (${hoursRemaining}h left). Please renew the app service.';
+    }
+    return 'Your subscription expires in $daysRemaining $dayWord. Please renew the app service.';
+  }
+
+  String get shortBadge {
+    if (!isActive) return 'SUSPENDED';
+    if (isExpired) return 'EXPIRED';
+    final dayWord = daysRemaining == 1 ? 'day' : 'days';
+    if (planType == 'trial') return 'TRIAL • $daysRemaining $dayWord left';
+    if (daysRemaining <= 10) return 'EXPIRES IN $daysRemaining $dayWord';
+    return 'YEARLY • $daysRemaining $dayWord left';
+  }
+}
+
+Future<void> ensureDefaultOrganizationExists() async {
+  try {
+    final ref = FirebaseFirestore.instance
+        .collection('organizations')
+        .doc(defaultOrgId);
+    final snap = await ref.get().timeout(const Duration(seconds: 4));
+    if (!snap.exists) {
+      final now = DateTime.now();
+      await ref.set({
+        ...defaultRpamOrgData(),
+        'trialStartedAt': Timestamp.fromDate(now),
+        'subscriptionStartsAt': Timestamp.fromDate(now),
+        'subscriptionExpiresAt':
+            Timestamp.fromDate(now.add(const Duration(days: 365))),
+        'createdAt': FieldValue.serverTimestamp(),
+      });
+    }
+  } catch (_) {}
+}
 
 const String cloudinaryCloudName = "gkzl6iaj";
 const String cloudinaryUploadPreset = "lj2fcpqk";
@@ -93,6 +255,22 @@ class SavedCredentialsHelper {
   static const _kPassword = 'rpam_saved_password';
   static const _kRemember = 'rpam_remember_me';
   static const _kLastActivity = 'rpam_last_activity_ms';
+  static const _kSelectedOrg = 'rpam_selected_org_id';
+
+  static Future<void> saveSelectedOrgId(String orgId) async {
+    try {
+      await _storage.write(key: _kSelectedOrg, value: orgId);
+    } catch (_) {}
+  }
+
+  static Future<String> loadSelectedOrgId() async {
+    try {
+      final v = await _storage.read(key: _kSelectedOrg);
+      return (v == null || v.trim().isEmpty) ? defaultOrgId : v.trim();
+    } catch (_) {
+      return defaultOrgId;
+    }
+  }
 
   static Future<void> touchActivity([DateTime? at]) async {
     try {
@@ -442,6 +620,7 @@ Future<void> recordUserLoginAudit(User user, ExpenseRecord userData) async {
         'lastIp': ipAddress,
       }),
       FirebaseFirestore.instance.collection('login_logs').add({
+        'orgId': (userData['orgId'] ?? OrganizationSession.currentOrgId).toString(),
         'uid': user.uid,
         'name': userData['name'] ?? '',
         'email': userData['email'] ?? user.email ?? '',
@@ -468,9 +647,38 @@ Future<void> recordLoginAuditInBackground(User user) async {
 }
 
 // ==================== OFFICIAL COLLEGE LETTERHEAD FOR PDF/EXCEL/CSV ====================
-Future<pw.Widget> buildPdfLetterhead(String reportTitle) async {
-  final logoBytes = await rootBundle.load('assets/logo.png');
-  final logoImage = pw.MemoryImage(logoBytes.buffer.asUint8List());
+Future<pw.Widget> buildPdfLetterhead(
+  String reportTitle, {
+  Map<String, dynamic>? orgData,
+}) async {
+  final org = orgData ?? OrganizationSession.currentOrgData;
+  final trustName = (org['trustName'] ?? '').toString().trim();
+  final collegeName = (org['name'] ?? 'RPAM MANAGER').toString().trim();
+  final address = (org['address'] ?? '').toString().trim();
+  final contact = (org['contact'] ?? '').toString().trim();
+  final email = (org['email'] ?? '').toString().trim();
+  final affiliation = (org['affiliation'] ?? '').toString().trim();
+  final refNo = (org['refNo'] ?? 'rpampp').toString().trim();
+  final logoUrl = (org['logoUrl'] ?? '').toString().trim();
+
+  pw.MemoryImage logoImage;
+  Uint8List? remoteLogoBytes;
+  if (logoUrl.isNotEmpty) {
+    try {
+      final res = await http
+          .get(Uri.parse(logoUrl))
+          .timeout(const Duration(seconds: 4));
+      if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
+        remoteLogoBytes = res.bodyBytes;
+      }
+    } catch (_) {}
+  }
+  if (remoteLogoBytes != null) {
+    logoImage = pw.MemoryImage(remoteLogoBytes);
+  } else {
+    final logoBytes = await rootBundle.load('assets/logo.png');
+    logoImage = pw.MemoryImage(logoBytes.buffer.asUint8List());
+  }
 
   return pw.Column(
     crossAxisAlignment: pw.CrossAxisAlignment.center,
@@ -484,38 +692,39 @@ Future<pw.Widget> buildPdfLetterhead(String reportTitle) async {
             child: pw.Column(
               crossAxisAlignment: pw.CrossAxisAlignment.center,
               children: [
+                if (trustName.isNotEmpty)
+                  pw.Text(
+                    trustName,
+                    style: const pw.TextStyle(fontSize: 10),
+                    textAlign: pw.TextAlign.center,
+                  ),
                 pw.Text(
-                  "Shri Baliraja Shikshan Sanstha, Someshwar's",
-                  style: const pw.TextStyle(fontSize: 10),
-                ),
-                pw.Text(
-                  'RAMRAO PATIL AYURVED',
+                  collegeName.toUpperCase(),
+                  textAlign: pw.TextAlign.center,
                   style: pw.TextStyle(
-                    fontSize: 15,
+                    fontSize: 14,
                     fontWeight: pw.FontWeight.bold,
                     color: PdfColor.fromHex('#8B0000'),
                   ),
                 ),
-                pw.Text(
-                  'MAHAVIDYALAYA & RUGNALAYA',
-                  style: pw.TextStyle(
-                    fontSize: 13,
-                    fontWeight: pw.FontWeight.bold,
-                    color: PdfColor.fromHex('#8B0000'),
+                if (address.isNotEmpty)
+                  pw.Text(
+                    address,
+                    style: const pw.TextStyle(fontSize: 8),
+                    textAlign: pw.TextAlign.center,
                   ),
-                ),
-                pw.Text(
-                  'BUS STAND ROAD, PURNA-431511 TQ.PURNA DIST. PARBHANI',
-                  style: const pw.TextStyle(fontSize: 8),
-                ),
-                pw.Text(
-                  'Mob: 7620515721, 8007002174 / Ph: (02452) 254725 / Fax: (02452) 255088',
-                  style: const pw.TextStyle(fontSize: 8),
-                ),
-                pw.Text(
-                  'Email: rpampp@gmail.com / www.rpayurvedcollege.org',
-                  style: const pw.TextStyle(fontSize: 8),
-                ),
+                if (contact.isNotEmpty)
+                  pw.Text(
+                    contact,
+                    style: const pw.TextStyle(fontSize: 8),
+                    textAlign: pw.TextAlign.center,
+                  ),
+                if (email.isNotEmpty)
+                  pw.Text(
+                    email,
+                    style: const pw.TextStyle(fontSize: 8),
+                    textAlign: pw.TextAlign.center,
+                  ),
               ],
             ),
           ),
@@ -523,21 +732,18 @@ Future<pw.Widget> buildPdfLetterhead(String reportTitle) async {
       ),
       pw.SizedBox(height: 4),
       pw.Divider(thickness: 1),
+      if (affiliation.isNotEmpty) ...[
+        pw.Text(
+          affiliation,
+          style: const pw.TextStyle(fontSize: 8),
+          textAlign: pw.TextAlign.center,
+        ),
+        pw.Divider(thickness: 1),
+      ],
       pw.Row(
         mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
         children: [
-          pw.Text('1) Recognized by NCISM, New Delhi',
-              style: const pw.TextStyle(fontSize: 8)),
-          pw.Text(
-              '2) Affiliated to Maharashtra University of Health Sciences, Nashik',
-              style: const pw.TextStyle(fontSize: 8)),
-        ],
-      ),
-      pw.Divider(thickness: 1),
-      pw.Row(
-        mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
-        children: [
-          pw.Text('RefNo: rpampp',
+          pw.Text('RefNo: ${refNo.isNotEmpty ? refNo : '-'}',
               style: pw.TextStyle(fontSize: 9, fontWeight: pw.FontWeight.bold)),
           pw.Text(
               'Date: ${DateFormat('dd/MM/yyyy').format(DateTime.now())}',
@@ -552,31 +758,44 @@ Future<pw.Widget> buildPdfLetterhead(String reportTitle) async {
   );
 }
 
-void appendExcelLetterhead(xl.Sheet sheet, String reportTitle) {
+void appendExcelLetterhead(
+  xl.Sheet sheet,
+  String reportTitle, {
+  Map<String, dynamic>? orgData,
+}) {
+  final org = orgData ?? OrganizationSession.currentOrgData;
+  final trustName = (org['trustName'] ?? '').toString().trim();
+  final collegeName = (org['name'] ?? 'RPAM MANAGER').toString().trim();
+  final address = (org['address'] ?? '').toString().trim();
+  final contact = (org['contact'] ?? '').toString().trim();
+  final email = (org['email'] ?? '').toString().trim();
+  final affiliation = (org['affiliation'] ?? '').toString().trim();
+  final refNo = (org['refNo'] ?? 'rpampp').toString().trim();
+
+  final headerLine = trustName.isNotEmpty
+      ? '$trustName - ${collegeName.toUpperCase()}'
+      : collegeName.toUpperCase();
+  sheet.appendRow([xl.TextCellValue(headerLine)]);
+  final infoParts = [address, contact, email].where((s) => s.isNotEmpty).join(' | ');
+  if (infoParts.isNotEmpty) {
+    sheet.appendRow([xl.TextCellValue(infoParts)]);
+  }
+  if (affiliation.isNotEmpty) {
+    sheet.appendRow([xl.TextCellValue(affiliation)]);
+  }
   sheet.appendRow([
     xl.TextCellValue(
-        "Shri Baliraja Shikshan Sanstha, Someshwar's - RAMRAO PATIL AYURVED MAHAVIDYALAYA & RUGNALAYA")
-  ]);
-  sheet.appendRow([
-    xl.TextCellValue(
-        'BUS STAND ROAD, PURNA-431511 TQ.PURNA DIST. PARBHANI | Mob: 7620515721, 8007002174 | Email: rpampp@gmail.com')
-  ]);
-  sheet.appendRow([
-    xl.TextCellValue(
-        '1) Recognized by NCISM, New Delhi | 2) Affiliated to Maharashtra University of Health Sciences, Nashik')
-  ]);
-  sheet.appendRow([
-    xl.TextCellValue(
-        'RefNo: rpampp | Date: ${DateFormat('dd/MM/yyyy').format(DateTime.now())} | $reportTitle')
+        'RefNo: $refNo | Date: ${DateFormat('dd/MM/yyyy').format(DateTime.now())} | $reportTitle')
   ]);
   sheet.appendRow([xl.TextCellValue('')]);
 }
 
-String csvLetterheadHeader(String reportTitle) {
-  return '"Shri Baliraja Shikshan Sanstha, Someshwar\'s - RAMRAO PATIL AYURVED MAHAVIDYALAYA & RUGNALAYA"\n'
-      '"BUS STAND ROAD, PURNA-431511 TQ.PURNA DIST. PARBHANI | Mob: 7620515721, 8007002174 | Email: rpampp@gmail.com"\n'
-      '"1) Recognized by NCISM, New Delhi | 2) Affiliated to Maharashtra University of Health Sciences, Nashik"\n'
-      '"RefNo: rpampp | Date: ${DateFormat('dd/MM/yyyy').format(DateTime.now())} | $reportTitle"\n\n';
+String csvLetterheadHeader(String reportTitle, {Map<String, dynamic>? orgData}) {
+  final org = orgData ?? OrganizationSession.currentOrgData;
+  final collegeName = (org['name'] ?? 'RPAM MANAGER').toString().trim();
+  final address = (org['address'] ?? '').toString().trim();
+  final refNo = (org['refNo'] ?? 'rpampp').toString().trim();
+  return '"$collegeName"\n"$address"\n"RefNo: $refNo | Date: ${DateFormat('dd/MM/yyyy').format(DateTime.now())} | $reportTitle"\n\n';
 }
 
 // ==================== STATUS CHIP & RECEIPT DIALOG ====================
@@ -1302,10 +1521,13 @@ class _AuthGateState extends State<AuthGate> {
   bool _updateCheckStarted = false;
   String? _cachedUid;
   Stream<DocumentSnapshot>? _userDocStream;
+  String? _cachedOrgId;
+  Stream<DocumentSnapshot>? _orgDocStream;
 
   @override
   void initState() {
     super.initState();
+    unawaited(ensureDefaultOrganizationExists());
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!_updateCheckStarted) {
         _updateCheckStarted = true;
@@ -1323,6 +1545,17 @@ class _AuthGateState extends State<AuthGate> {
           .snapshots();
     }
     return _userDocStream!;
+  }
+
+  Stream<DocumentSnapshot> _getOrgStream(String orgId) {
+    if (_cachedOrgId != orgId || _orgDocStream == null) {
+      _cachedOrgId = orgId;
+      _orgDocStream = FirebaseFirestore.instance
+          .collection('organizations')
+          .doc(orgId)
+          .snapshots();
+    }
+    return _orgDocStream!;
   }
 
   Future<void> _checkForAppUpdate() async {
@@ -1423,6 +1656,8 @@ class _AuthGateState extends State<AuthGate> {
         if (user == null) {
           _cachedUid = null;
           _userDocStream = null;
+          _cachedOrgId = null;
+          _orgDocStream = null;
           return const LoginScreen();
         }
         return StreamBuilder<DocumentSnapshot>(
@@ -1438,11 +1673,92 @@ class _AuthGateState extends State<AuthGate> {
             }
             final data = userDoc.data!.data() as ExpenseRecord;
             final role = (data['role'] ?? 'employee').toString();
-            if (role == 'admin') return AdminHomeScreen(adminData: data);
-            if (role == 'accountant') {
-              return AccountantHomeScreen(userData: data);
+
+            if (role == 'super_admin') {
+              return SuperAdminHomeScreen(superAdminData: data);
             }
-            return EmployeeHomeScreen(userData: data);
+
+            final userOrgId = (data['orgId'] ?? defaultOrgId).toString().trim();
+            final effectiveOrgId =
+                userOrgId.isEmpty ? defaultOrgId : userOrgId;
+
+            return StreamBuilder<DocumentSnapshot>(
+              stream: _getOrgStream(effectiveOrgId),
+              builder: (context, orgSnap) {
+                Map<String, dynamic> orgData = defaultRpamOrgData();
+                if (orgSnap.hasData &&
+                    orgSnap.data!.exists &&
+                    orgSnap.data!.data() != null) {
+                  orgData = orgSnap.data!.data() as ExpenseRecord;
+                }
+                OrganizationSession.set(effectiveOrgId, orgData);
+                final sub = SubscriptionStatus.fromOrgData(orgData);
+
+                if (sub.isExpired) {
+                  return SubscriptionExpiredScreen(
+                    orgName: OrganizationSession.orgName,
+                    status: sub,
+                  );
+                }
+
+                Widget homeWidget;
+                if (role == 'admin') {
+                  homeWidget = AdminHomeScreen(
+                    adminData: data,
+                    orgId: effectiveOrgId,
+                    orgData: orgData,
+                  );
+                } else if (role == 'accountant') {
+                  homeWidget = AccountantHomeScreen(
+                    userData: data,
+                    orgId: effectiveOrgId,
+                    orgData: orgData,
+                  );
+                } else {
+                  homeWidget = EmployeeHomeScreen(
+                    userData: data,
+                    orgId: effectiveOrgId,
+                    orgData: orgData,
+                  );
+                }
+
+                if (sub.showCountdownWarning) {
+                  return Column(
+                    children: [
+                      Material(
+                        color: Colors.orange.shade800,
+                        child: SafeArea(
+                          bottom: false,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 12, vertical: 6),
+                            child: Row(
+                              children: [
+                                const Icon(Icons.timer_outlined,
+                                    color: Colors.white, size: 16),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    sub.countdownHeadline,
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.bold,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                      Expanded(child: homeWidget),
+                    ],
+                  );
+                }
+                return homeWidget;
+              },
+            );
           },
         );
       },
@@ -1450,10 +1766,101 @@ class _AuthGateState extends State<AuthGate> {
   }
 }
 
+class SubscriptionExpiredScreen extends StatelessWidget {
+  final String orgName;
+  final SubscriptionStatus status;
+  const SubscriptionExpiredScreen({
+    super.key,
+    required this.orgName,
+    required this.status,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final expStr = status.expiresAt != null
+        ? DateFormat('dd MMM yyyy, hh:mm a').format(status.expiresAt!)
+        : 'Expired';
+    return Scaffold(
+      body: BamsMedicalBackground(
+        child: SafeArea(
+          child: Center(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 420),
+                child: Card(
+                  elevation: 8,
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(22)),
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const CircleAvatar(
+                          radius: 34,
+                          backgroundColor: Color(0xFFFFEBEE),
+                          child: Icon(Icons.lock_clock_rounded,
+                              color: Colors.red, size: 38),
+                        ),
+                        const SizedBox(height: 14),
+                        const Text(
+                          'Subscription Expired',
+                          style: TextStyle(
+                            fontSize: 21,
+                            fontWeight: FontWeight.bold,
+                            color: Colors.red,
+                          ),
+                          textAlign: TextAlign.center,
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          orgName,
+                          style: const TextStyle(
+                              fontWeight: FontWeight.bold, fontSize: 14),
+                          textAlign: TextAlign.center,
+                        ),
+                        const SizedBox(height: 10),
+                        Text(
+                          '${status.countdownHeadline}\n\nExpired on: $expStr\n\nPlease contact Super Admin to renew your Yearly Package.',
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                              fontSize: 13, color: Colors.black87),
+                        ),
+                        const SizedBox(height: 20),
+                        SizedBox(
+                          width: double.infinity,
+                          height: 46,
+                          child: FilledButton.icon(
+                            style: FilledButton.styleFrom(
+                                backgroundColor: Colors.red),
+                            onPressed: () => FirebaseAuth.instance.signOut(),
+                            icon: const Icon(Icons.logout),
+                            label: const Text('Back to Login'),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 // ==================== 3D ANIMATED LOGO MEDALLION ====================
 class Logo3DMedallion extends StatefulWidget {
   final double size;
-  const Logo3DMedallion({super.key, this.size = 124});
+  final String logoUrl;
+  const Logo3DMedallion({
+    super.key,
+    this.size = 124,
+    this.logoUrl = '',
+  });
 
   @override
   State<Logo3DMedallion> createState() => _Logo3DMedallionState();
@@ -1611,7 +2018,14 @@ class _Logo3DMedallionState extends State<Logo3DMedallion>
           ],
         );
       },
-      child: Image.asset('assets/logo.png', fit: BoxFit.contain),
+      child: widget.logoUrl.trim().isNotEmpty
+          ? Image.network(
+              widget.logoUrl.trim(),
+              fit: BoxFit.contain,
+              errorBuilder: (_, __, ___) =>
+                  Image.asset('assets/logo.png', fit: BoxFit.contain),
+            )
+          : Image.asset('assets/logo.png', fit: BoxFit.contain),
     );
   }
 }
@@ -2156,6 +2570,8 @@ class _LoginScreenState extends State<LoginScreen> {
   bool _obscure = true;
   bool _rememberMe = true;
   bool _hasSavedCredentials = false;
+  String _selectedOrgId = defaultOrgId;
+  String? _lastPopupShownKey;
 
   @override
   void initState() {
@@ -2165,8 +2581,10 @@ class _LoginScreenState extends State<LoginScreen> {
 
   Future<void> _loadSavedCredentials() async {
     final saved = await SavedCredentialsHelper.load();
+    final savedOrg = await SavedCredentialsHelper.loadSelectedOrgId();
     if (!mounted) return;
     setState(() {
+      _selectedOrgId = savedOrg;
       _rememberMe = saved.remember;
       if (saved.email.isNotEmpty) {
         _emailCtrl.text = saved.email;
@@ -2176,6 +2594,72 @@ class _LoginScreenState extends State<LoginScreen> {
       }
       _hasSavedCredentials =
           saved.email.isNotEmpty || saved.password.isNotEmpty;
+    });
+  }
+
+  void _maybeShowSubscriptionPopup(
+    String orgId,
+    String orgName,
+    SubscriptionStatus sub,
+  ) {
+    if (!sub.isExpired && !sub.showCountdownWarning) return;
+    final key = '${orgId}_${sub.isExpired}_${sub.daysRemaining}';
+    if (_lastPopupShownKey == key) return;
+    _lastPopupShownKey = key;
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      showDialog(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Row(
+            children: [
+              Icon(
+                sub.isExpired
+                    ? Icons.error_outline_rounded
+                    : Icons.notifications_active_rounded,
+                color: sub.isExpired ? Colors.red : Colors.orange.shade800,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  sub.isExpired
+                      ? 'Subscription Expired'
+                      : 'Subscription Renewal Alert',
+                ),
+              ),
+            ],
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                orgName,
+                style:
+                    const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                sub.isExpired
+                    ? 'Your subscription has expired. Please renew the app service (Yearly Package) to continue.'
+                    : 'Your subscription expires in ${sub.daysRemaining} ${sub.daysRemaining == 1 ? 'day' : 'days'}.\n\nPlease renew the app service (Yearly Package) to avoid interruption.',
+                style: const TextStyle(fontSize: 13.5),
+              ),
+            ],
+          ),
+          actions: [
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor:
+                    sub.isExpired ? Colors.red : const Color(0xFF1B5E20),
+              ),
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('OK'),
+            ),
+          ],
+        ),
+      );
     });
   }
 
@@ -2205,6 +2689,7 @@ class _LoginScreenState extends State<LoginScreen> {
         password: password,
       );
       unawaited(SavedCredentialsHelper.touchActivity());
+      unawaited(SavedCredentialsHelper.saveSelectedOrgId(_selectedOrgId));
       unawaited(
         SavedCredentialsHelper.save(
           email: email,
@@ -2219,7 +2704,8 @@ class _LoginScreenState extends State<LoginScreen> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(e.message ?? 'Login failed. Please check credentials.'),
+            content:
+                Text(e.message ?? 'Login failed. Please check credentials.'),
             backgroundColor: Colors.red,
           ),
         );
@@ -2236,180 +2722,296 @@ class _LoginScreenState extends State<LoginScreen> {
       child: Scaffold(
         body: BamsMedicalBackground(
           child: SafeArea(
-            child: Center(
-              child: SingleChildScrollView(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 420),
-                  child: Card(
-                    elevation: 8,
-                    color: Colors.white.withValues(alpha: 0.94),
-                    surfaceTintColor: Colors.white,
-                    shadowColor:
-                        const Color(0xFF1B5E20).withValues(alpha: 0.18),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(24),
-                    ),
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(22, 26, 22, 22),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.center,
-                        children: [
-                          const Logo3DMedallion(size: 122),
-                          const SizedBox(height: 14),
-                          const SizedBox(
-                            width: double.infinity,
-                            child: FittedBox(
-                              fit: BoxFit.scaleDown,
-                              alignment: Alignment.center,
-                              child: Text(
-                                'RPAM MANAGER',
-                                textAlign: TextAlign.center,
-                                maxLines: 1,
-                                style: TextStyle(
-                                  fontSize: 25,
-                                  fontWeight: FontWeight.w900,
-                                  color: Color(0xFF1B5E20),
-                                  letterSpacing: 1.1,
+            child: StreamBuilder<QuerySnapshot>(
+              stream: FirebaseFirestore.instance
+                  .collection('organizations')
+                  .snapshots(),
+              builder: (context, orgSnap) {
+                final orgList = <Map<String, dynamic>>[];
+                if (orgSnap.hasData) {
+                  for (final doc in orgSnap.data!.docs) {
+                    final d = doc.data() as ExpenseRecord;
+                    orgList.add(<String, dynamic>{...d, 'orgId': doc.id});
+                  }
+                }
+                if (orgList.isEmpty) {
+                  orgList.add(defaultRpamOrgData());
+                }
+                orgList.sort((a, b) => (a['name'] ?? '')
+                    .toString()
+                    .compareTo((b['name'] ?? '').toString()));
+
+                final selectedOrg = orgList.firstWhere(
+                  (o) => o['orgId'] == _selectedOrgId,
+                  orElse: () => orgList.first,
+                );
+                final effectiveOrgId = selectedOrg['orgId'].toString();
+                final orgName = (selectedOrg['name'] ??
+                        'Ramrao Patil Ayurved Mahavidyalaya & Rugnalaya')
+                    .toString();
+                final shortName =
+                    (selectedOrg['shortName'] ?? 'RPAM MANAGER').toString();
+                final logoUrl = (selectedOrg['logoUrl'] ?? '').toString();
+                final sub = SubscriptionStatus.fromOrgData(selectedOrg);
+
+                _maybeShowSubscriptionPopup(effectiveOrgId, orgName, sub);
+
+                return Center(
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 20, vertical: 20),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 420),
+                      child: Card(
+                        elevation: 8,
+                        color: Colors.white.withValues(alpha: 0.94),
+                        surfaceTintColor: Colors.white,
+                        shadowColor:
+                            const Color(0xFF1B5E20).withValues(alpha: 0.18),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(24),
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(22, 22, 22, 20),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.center,
+                            children: [
+                              Logo3DMedallion(size: 112, logoUrl: logoUrl),
+                              const SizedBox(height: 10),
+                              SizedBox(
+                                width: double.infinity,
+                                child: FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  alignment: Alignment.center,
+                                  child: Text(
+                                    shortName.isNotEmpty
+                                        ? shortName
+                                        : 'RPAM MANAGER',
+                                    textAlign: TextAlign.center,
+                                    maxLines: 1,
+                                    style: const TextStyle(
+                                      fontSize: 24,
+                                      fontWeight: FontWeight.w900,
+                                      color: Color(0xFF1B5E20),
+                                      letterSpacing: 1.0,
+                                    ),
+                                  ),
                                 ),
                               ),
-                            ),
-                          ),
-                          const SizedBox(height: 8),
-                          Container(
-                            width: 64,
-                            height: 3.5,
-                            decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(4),
-                              gradient: const LinearGradient(
-                                colors: [
-                                  Color(0xFFD49B1A),
-                                  Color(0xFF1B5E20),
+                              const SizedBox(height: 6),
+                              Container(
+                                width: 64,
+                                height: 3.5,
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(4),
+                                  gradient: const LinearGradient(
+                                    colors: [
+                                      Color(0xFFD49B1A),
+                                      Color(0xFF1B5E20),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                orgName,
+                                style: const TextStyle(
+                                  fontSize: 12.5,
+                                  color: Colors.black54,
+                                  height: 1.35,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                                textAlign: TextAlign.center,
+                              ),
+                              if (sub.isExpired || sub.showCountdownWarning) ...[
+                                const SizedBox(height: 12),
+                                Container(
+                                  width: double.infinity,
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 12, vertical: 10),
+                                  decoration: BoxDecoration(
+                                    color: sub.isExpired
+                                        ? Colors.red.shade50
+                                        : Colors.orange.shade50,
+                                    borderRadius: BorderRadius.circular(12),
+                                    border: Border.all(
+                                      color: sub.isExpired
+                                          ? Colors.red.shade300
+                                          : Colors.orange.shade400,
+                                    ),
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      Icon(
+                                        sub.isExpired
+                                            ? Icons.error_outline_rounded
+                                            : Icons.hourglass_bottom_rounded,
+                                        color: sub.isExpired
+                                            ? Colors.red.shade700
+                                            : Colors.orange.shade900,
+                                        size: 20,
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Expanded(
+                                        child: Text(
+                                          sub.countdownHeadline,
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.bold,
+                                            color: sub.isExpired
+                                                ? Colors.red.shade900
+                                                : Colors.orange.shade900,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                              const SizedBox(height: 14),
+                              DropdownButtonFormField<String>(
+                                value: effectiveOrgId,
+                                isExpanded: true,
+                                decoration: const InputDecoration(
+                                  labelText: 'Select College / Organization',
+                                  prefixIcon: Icon(Icons.school_outlined),
+                                  border: OutlineInputBorder(),
+                                  isDense: true,
+                                ),
+                                items: orgList
+                                    .map((o) => DropdownMenuItem<String>(
+                                          value: o['orgId'].toString(),
+                                          child: Text(
+                                            (o['name'] ?? '').toString(),
+                                            overflow: TextOverflow.ellipsis,
+                                            style:
+                                                const TextStyle(fontSize: 13),
+                                          ),
+                                        ))
+                                    .toList(),
+                                onChanged: (v) {
+                                  if (v == null) return;
+                                  setState(() {
+                                    _selectedOrgId = v;
+                                    _lastPopupShownKey = null;
+                                  });
+                                  unawaited(
+                                      SavedCredentialsHelper.saveSelectedOrgId(
+                                          v));
+                                },
+                              ),
+                              const SizedBox(height: 12),
+                              TextField(
+                                controller: _emailCtrl,
+                                keyboardType: TextInputType.emailAddress,
+                                textInputAction: TextInputAction.next,
+                                decoration: const InputDecoration(
+                                  labelText: 'User ID (Email)',
+                                  prefixIcon: Icon(Icons.email_outlined),
+                                  border: OutlineInputBorder(),
+                                ),
+                              ),
+                              const SizedBox(height: 12),
+                              TextField(
+                                controller: _passCtrl,
+                                obscureText: _obscure,
+                                onSubmitted: (_) => _loading ? null : _login(),
+                                decoration: InputDecoration(
+                                  labelText: 'Password',
+                                  prefixIcon: const Icon(Icons.lock_outline),
+                                  suffixIcon: IconButton(
+                                    icon: Icon(_obscure
+                                        ? Icons.visibility
+                                        : Icons.visibility_off),
+                                    onPressed: () =>
+                                        setState(() => _obscure = !_obscure),
+                                  ),
+                                  border: const OutlineInputBorder(),
+                                ),
+                              ),
+                              const SizedBox(height: 8),
+                              Row(
+                                children: [
+                                  SizedBox(
+                                    width: 28,
+                                    height: 28,
+                                    child: Checkbox(
+                                      value: _rememberMe,
+                                      materialTapTargetSize:
+                                          MaterialTapTargetSize.shrinkWrap,
+                                      onChanged: (v) => setState(
+                                          () => _rememberMe = v ?? true),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: GestureDetector(
+                                      onTap: () => setState(
+                                          () => _rememberMe = !_rememberMe),
+                                      child: const Text(
+                                        'Remember User ID & Password',
+                                        style: TextStyle(fontSize: 13),
+                                      ),
+                                    ),
+                                  ),
+                                  if (_hasSavedCredentials)
+                                    TextButton(
+                                      style: TextButton.styleFrom(
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 8),
+                                        minimumSize: const Size(0, 32),
+                                      ),
+                                      onPressed: () async {
+                                        await SavedCredentialsHelper.clear();
+                                        if (!mounted) return;
+                                        setState(() {
+                                          _emailCtrl.clear();
+                                          _passCtrl.clear();
+                                          _rememberMe = false;
+                                          _hasSavedCredentials = false;
+                                        });
+                                      },
+                                      child: const Text('Clear',
+                                          style: TextStyle(fontSize: 12)),
+                                    ),
                                 ],
                               ),
-                            ),
-                          ),
-                          const SizedBox(height: 8),
-                          const Text(
-                            'Ramrao Patil Ayurved Mahavidyalaya & Rugnalaya',
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              color: Colors.black54,
-                              height: 1.35,
-                              fontWeight: FontWeight.w500,
-                            ),
-                            textAlign: TextAlign.center,
-                          ),
-                          const SizedBox(height: 22),
-                          TextField(
-                            controller: _emailCtrl,
-                            keyboardType: TextInputType.emailAddress,
-                            textInputAction: TextInputAction.next,
-                            decoration: const InputDecoration(
-                              labelText: 'User ID (Email)',
-                              prefixIcon: Icon(Icons.email_outlined),
-                              border: OutlineInputBorder(),
-                            ),
-                          ),
-                          const SizedBox(height: 14),
-                          TextField(
-                            controller: _passCtrl,
-                            obscureText: _obscure,
-                            onSubmitted: (_) => _loading ? null : _login(),
-                            decoration: InputDecoration(
-                              labelText: 'Password',
-                              prefixIcon: const Icon(Icons.lock_outline),
-                              suffixIcon: IconButton(
-                                icon: Icon(_obscure
-                                    ? Icons.visibility
-                                    : Icons.visibility_off),
-                                onPressed: () =>
-                                    setState(() => _obscure = !_obscure),
-                              ),
-                              border: const OutlineInputBorder(),
-                            ),
-                          ),
-                          const SizedBox(height: 8),
-                          Row(
-                            children: [
+                              const SizedBox(height: 14),
                               SizedBox(
-                                width: 28,
-                                height: 28,
-                                child: Checkbox(
-                                  value: _rememberMe,
-                                  materialTapTargetSize:
-                                      MaterialTapTargetSize.shrinkWrap,
-                                  onChanged: (v) =>
-                                      setState(() => _rememberMe = v ?? true),
+                                width: double.infinity,
+                                height: 48,
+                                child: FilledButton.icon(
+                                  onPressed: _loading ? null : _login,
+                                  icon: _loading
+                                      ? const SizedBox(
+                                          width: 18,
+                                          height: 18,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 2,
+                                            color: Colors.white,
+                                          ),
+                                        )
+                                      : const Icon(Icons.login),
+                                  label:
+                                      Text(_loading ? 'Signing In...' : 'Login'),
                                 ),
                               ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: GestureDetector(
-                                  onTap: () => setState(
-                                      () => _rememberMe = !_rememberMe),
-                                  child: const Text(
-                                    'Remember User ID & Password',
-                                    style: TextStyle(fontSize: 13),
-                                  ),
-                                ),
+                              const SizedBox(height: 12),
+                              const Text(
+                                'Build v1.0.$currentAppBuild | Auto-logout after 5 min idle',
+                                style: TextStyle(
+                                    fontSize: 11, color: Colors.black45),
+                                textAlign: TextAlign.center,
                               ),
-                              if (_hasSavedCredentials)
-                                TextButton(
-                                  style: TextButton.styleFrom(
-                                    padding: const EdgeInsets.symmetric(
-                                        horizontal: 8),
-                                    minimumSize: const Size(0, 32),
-                                  ),
-                                  onPressed: () async {
-                                    await SavedCredentialsHelper.clear();
-                                    if (!mounted) return;
-                                    setState(() {
-                                      _emailCtrl.clear();
-                                      _passCtrl.clear();
-                                      _rememberMe = false;
-                                      _hasSavedCredentials = false;
-                                    });
-                                  },
-                                  child: const Text('Clear',
-                                      style: TextStyle(fontSize: 12)),
-                                ),
                             ],
                           ),
-                          const SizedBox(height: 16),
-                          SizedBox(
-                            width: double.infinity,
-                            height: 48,
-                            child: FilledButton.icon(
-                              onPressed: _loading ? null : _login,
-                              icon: _loading
-                                  ? const SizedBox(
-                                      width: 18,
-                                      height: 18,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2,
-                                        color: Colors.white,
-                                      ),
-                                    )
-                                  : const Icon(Icons.login),
-                              label: Text(_loading ? 'Signing In...' : 'Login'),
-                            ),
-                          ),
-                          const SizedBox(height: 14),
-                          const Text(
-                            'Build v1.0.$currentAppBuild | Auto-logout after 5 min idle',
-                            style:
-                                TextStyle(fontSize: 11, color: Colors.black45),
-                            textAlign: TextAlign.center,
-                          ),
-                        ],
+                        ),
                       ),
                     ),
                   ),
-                ),
-              ),
+                );
+              },
             ),
           ),
         ),
@@ -2526,6 +3128,7 @@ class _PersonalExpenseSectionState extends State<PersonalExpenseSection>
       if (url == null) throw Exception('Receipt upload failed');
 
       await FirebaseFirestore.instance.collection('expenses').add({
+        'orgId': OrganizationSession.currentOrgId,
         'userId': widget.userData['uid'],
         'userName': widget.userData['name'],
         'department': widget.userData['department'],
@@ -2676,7 +3279,10 @@ class _PersonalExpenseSectionState extends State<PersonalExpenseSection>
       builder: (context, snap) {
         final rawDocs = List<QueryDocumentSnapshot>.from(
           snap.data?.docs ?? <QueryDocumentSnapshot>[],
-        );
+        ).where((doc) {
+          final d = doc.data() as ExpenseRecord;
+          return docMatchesOrg(d, OrganizationSession.currentOrgId);
+        }).toList();
         rawDocs.sort((a, b) {
           final aTs = (a.data() as ExpenseRecord)['createdAt'] as Timestamp?;
           final bTs = (b.data() as ExpenseRecord)['createdAt'] as Timestamp?;
@@ -3392,13 +3998,22 @@ class _PersonalExpenseSectionState extends State<PersonalExpenseSection>
 // ==================== EMPLOYEE SCREEN ====================
 class EmployeeHomeScreen extends StatelessWidget {
   final ExpenseRecord userData;
-  const EmployeeHomeScreen({super.key, required this.userData});
+  final String? orgId;
+  final Map<String, dynamic>? orgData;
+  const EmployeeHomeScreen({
+    super.key,
+    required this.userData,
+    this.orgId,
+    this.orgData,
+  });
 
   @override
   Widget build(BuildContext context) {
     final photoUrl = (userData['photoUrl'] ?? '').toString();
     final userName = (userData['name'] ?? 'Employee').toString();
     final dept = (userData['department'] ?? '').toString();
+    final orgShort = (orgData?['shortName'] ?? OrganizationSession.shortName)
+        .toString();
 
     return Scaffold(
       appBar: AppBar(
@@ -3427,7 +4042,7 @@ class EmployeeHomeScreen extends StatelessWidget {
                         fontSize: 16, fontWeight: FontWeight.bold),
                   ),
                   Text(
-                    'Employee Dashboard • $dept',
+                    '$orgShort • $dept',
                     overflow: TextOverflow.ellipsis,
                     style:
                         const TextStyle(fontSize: 11, color: Colors.black54),
@@ -3475,7 +4090,11 @@ IconData getCategoryIcon(String category) {
   return Icons.category_rounded;
 }
 
-List<String> mergeCategories(QuerySnapshot? customCatSnap) {
+List<String> mergeCategories(
+  QuerySnapshot? customCatSnap, {
+  String? orgId,
+}) {
+  final effectiveOrg = orgId ?? OrganizationSession.currentOrgId;
   final seen = <String>{};
   final result = <String>[];
   for (final c in expenseCategories) {
@@ -3484,6 +4103,7 @@ List<String> mergeCategories(QuerySnapshot? customCatSnap) {
   if (customCatSnap != null) {
     for (final doc in customCatSnap.docs) {
       final data = doc.data() as ExpenseRecord;
+      if (!docMatchesOrg(data, effectiveOrg)) continue;
       final name = (data['name'] ?? '').toString().trim();
       if (name.isNotEmpty && seen.add(name.toLowerCase())) {
         result.add(name);
@@ -3493,10 +4113,19 @@ List<String> mergeCategories(QuerySnapshot? customCatSnap) {
   return result;
 }
 
-// ==================== ADMIN SCREEN (5 TABS) ====================
+// ==================== ADMIN SCREEN (5 TABS, ORG-SCOPED) ====================
 class AdminHomeScreen extends StatefulWidget {
   final ExpenseRecord adminData;
-  const AdminHomeScreen({super.key, required this.adminData});
+  final String? orgId;
+  final Map<String, dynamic>? orgData;
+  final bool isSuperAdminMode;
+  const AdminHomeScreen({
+    super.key,
+    required this.adminData,
+    this.orgId,
+    this.orgData,
+    this.isSuperAdminMode = false,
+  });
 
   @override
   State<AdminHomeScreen> createState() => _AdminHomeScreenState();
@@ -3504,11 +4133,64 @@ class AdminHomeScreen extends StatefulWidget {
 
 class _AdminHomeScreenState extends State<AdminHomeScreen> {
   int _tabIndex = 0;
+  bool _canBootstrapSuperAdmin = false;
 
   @override
   void initState() {
     super.initState();
+    if (widget.orgId != null && widget.orgData != null) {
+      OrganizationSession.set(widget.orgId!, widget.orgData!);
+    }
     unawaited(AppBackupService.runAutoDailyBackupIfDue());
+    if (!widget.isSuperAdminMode) {
+      unawaited(_checkSuperAdminBootstrap());
+    }
+  }
+
+  Future<void> _checkSuperAdminBootstrap() async {
+    try {
+      final snap = await FirebaseFirestore.instance
+          .collection('users')
+          .where('role', isEqualTo: 'super_admin')
+          .limit(1)
+          .get();
+      if (snap.docs.isEmpty && mounted) {
+        setState(() => _canBootstrapSuperAdmin = true);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _promoteToSuperAdmin() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Row(
+          children: [
+            Icon(Icons.verified_user, color: Color(0xFF1B5E20)),
+            SizedBox(width: 8),
+            Expanded(child: Text('Enable Super Admin Mode')),
+          ],
+        ),
+        content: const Text(
+          'Promote this owner account to Super Admin?\n\nAs Super Admin, you can register multiple colleges, set 1-day trials & yearly packages, create each college\'s first Admin, and manage all organizations.',
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel')),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Enable Super Admin'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) return;
+    await FirebaseFirestore.instance.collection('users').doc(uid).update({
+      'role': 'super_admin',
+    });
   }
 
   void _navigateToTab(int index) {
@@ -3521,6 +4203,8 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
   Widget build(BuildContext context) {
     final adminName = (widget.adminData['name'] ?? 'Admin').toString();
     final photoUrl = (widget.adminData['photoUrl'] ?? '').toString();
+    final orgName =
+        (widget.orgData?['name'] ?? OrganizationSession.orgName).toString();
     final pages = [
       AdminApprovalsAndDashboardTab(onNavigateToTab: _navigateToTab),
       const AdminDepartmentWiseViewTab(isAdmin: true),
@@ -3542,7 +4226,14 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
         backgroundColor: Colors.white,
         surfaceTintColor: Colors.white,
         elevation: 0.5,
-        titleSpacing: 12,
+        leading: widget.isSuperAdminMode
+            ? IconButton(
+                icon: const Icon(Icons.arrow_back),
+                tooltip: 'Back to Super Admin',
+                onPressed: () => Navigator.pop(context),
+              )
+            : null,
+        titleSpacing: widget.isSuperAdminMode ? 0 : 12,
         title: Row(
           children: [
             buildUserAvatar(
@@ -3566,7 +4257,7 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
                     overflow: TextOverflow.ellipsis,
                   ),
                   Text(
-                    'RPAM MANAGER • $adminName',
+                    '$orgName • $adminName',
                     style: const TextStyle(fontSize: 11, color: Colors.black54),
                     overflow: TextOverflow.ellipsis,
                   ),
@@ -3576,6 +4267,13 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
           ],
         ),
         actions: [
+          if (_canBootstrapSuperAdmin && !widget.isSuperAdminMode)
+            IconButton(
+              icon: const Icon(Icons.admin_panel_settings_rounded,
+                  color: Colors.deepPurple),
+              tooltip: 'Enable Super Admin Mode',
+              onPressed: _promoteToSuperAdmin,
+            ),
           IconButton(
             icon: const Icon(Icons.upload_file_rounded,
                 color: Color(0xFF1B5E20)),
@@ -3591,11 +4289,12 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
               tooltip: 'Back to Dashboard',
               onPressed: () => _navigateToTab(0),
             ),
-          IconButton(
-            icon: const Icon(Icons.logout),
-            tooltip: 'Logout',
-            onPressed: () => FirebaseAuth.instance.signOut(),
-          ),
+          if (!widget.isSuperAdminMode)
+            IconButton(
+              icon: const Icon(Icons.logout),
+              tooltip: 'Logout',
+              onPressed: () => FirebaseAuth.instance.signOut(),
+            ),
         ],
       ),
       body: pages[_tabIndex],
@@ -3797,6 +4496,7 @@ class _AdminApprovalsAndDashboardTabState
               final name = catCtrl.text.trim();
               if (name.isEmpty) return;
               await FirebaseFirestore.instance.collection('categories').add({
+                'orgId': OrganizationSession.currentOrgId,
                 'name': name,
                 'createdAt': FieldValue.serverTimestamp(),
               });
@@ -3977,14 +4677,31 @@ class _AdminApprovalsAndDashboardTabState
                       return const Center(child: CircularProgressIndicator());
                     }
 
-                    final expenseDocs = expSnap.data!.docs;
-                    final userDocs =
-                        userSnap.data?.docs ?? <QueryDocumentSnapshot>[];
-                    final deptDocs =
-                        deptSnap.data?.docs ?? <QueryDocumentSnapshot>[];
-                    final customCatDocs =
-                        catSnap.data?.docs ?? <QueryDocumentSnapshot>[];
-                    final allCategories = mergeCategories(catSnap.data);
+                    final activeOrgId = OrganizationSession.currentOrgId;
+                    final expenseDocs = expSnap.data!.docs
+                        .where((doc) => docMatchesOrg(
+                            doc.data() as ExpenseRecord, activeOrgId))
+                        .toList();
+                    final userDocs = (userSnap.data?.docs ??
+                            <QueryDocumentSnapshot>[])
+                        .where((doc) {
+                          final u = doc.data() as ExpenseRecord;
+                          if (u['role'] == 'super_admin') return false;
+                          return docMatchesOrg(u, activeOrgId);
+                        })
+                        .toList();
+                    final deptDocs = (deptSnap.data?.docs ??
+                            <QueryDocumentSnapshot>[])
+                        .where((doc) => docMatchesOrg(
+                            doc.data() as ExpenseRecord, activeOrgId))
+                        .toList();
+                    final customCatDocs = (catSnap.data?.docs ??
+                            <QueryDocumentSnapshot>[])
+                        .where((doc) => docMatchesOrg(
+                            doc.data() as ExpenseRecord, activeOrgId))
+                        .toList();
+                    final allCategories =
+                        mergeCategories(catSnap.data, orgId: activeOrgId);
 
                     double todayTotal = 0;
                     double monthTotal = 0;
@@ -5140,6 +5857,9 @@ class _AdminDepartmentWiseViewTabState
               final List<String> depts = <String>[
                 'All',
                 ...(snap.data?.docs
+                        .where((doc) => docMatchesOrg(
+                            doc.data() as ExpenseRecord,
+                            OrganizationSession.currentOrgId))
                         .map((d) => d['name'].toString())
                         .toList() ??
                     <String>[]),
@@ -5180,6 +5900,9 @@ class _AdminDepartmentWiseViewTabState
               }
               final filtered = snap.data!.docs.where((doc) {
                 final d = doc.data() as ExpenseRecord;
+                if (!docMatchesOrg(d, OrganizationSession.currentOrgId)) {
+                  return false;
+                }
                 if (_selectedDept == 'All') return true;
                 return d['department'] == _selectedDept;
               }).toList();
@@ -5315,6 +6038,7 @@ class _AdminDepartmentsTabState extends State<AdminDepartmentsTab> {
     final name = _deptCtrl.text.trim();
     if (name.isEmpty) return;
     await FirebaseFirestore.instance.collection('departments').add({
+      'orgId': OrganizationSession.currentOrgId,
       'name': name,
       'createdAt': FieldValue.serverTimestamp(),
     });
@@ -5379,7 +6103,11 @@ class _AdminDepartmentsTabState extends State<AdminDepartmentsTab> {
                 if (!snap.hasData) {
                   return const Center(child: CircularProgressIndicator());
                 }
-                final docs = snap.data!.docs;
+                final docs = snap.data!.docs
+                    .where((doc) => docMatchesOrg(
+                        doc.data() as ExpenseRecord,
+                        OrganizationSession.currentOrgId))
+                    .toList();
                 if (docs.isEmpty) {
                   return const Center(
                       child:
@@ -5505,6 +6233,7 @@ class _AdminUsersTabState extends State<AdminUsersTab> {
           .collection('users')
           .doc(cred.user!.uid)
           .set({
+        'orgId': OrganizationSession.currentOrgId,
         'uid': cred.user!.uid,
         'name': _nameCtrl.text.trim(),
         'email': _emailCtrl.text.trim(),
@@ -5674,6 +6403,9 @@ class _AdminUsersTabState extends State<AdminUsersTab> {
                 .snapshots(),
             builder: (context, snap) {
               final List<String> depts = snap.data?.docs
+                      .where((doc) => docMatchesOrg(
+                          doc.data() as ExpenseRecord,
+                          OrganizationSession.currentOrgId))
                       .map((d) => d['name'].toString())
                       .toList() ??
                   <String>[];
@@ -5729,7 +6461,11 @@ class _AdminUsersTabState extends State<AdminUsersTab> {
                     .limit(100)
                     .snapshots(),
                 builder: (context, logSnap) {
-                  final logs = logSnap.data?.docs ?? <QueryDocumentSnapshot>[];
+                  final logs = (logSnap.data?.docs ?? <QueryDocumentSnapshot>[])
+                      .where((doc) => docMatchesOrg(
+                          doc.data() as ExpenseRecord,
+                          OrganizationSession.currentOrgId))
+                      .toList();
                   return OutlinedButton.icon(
                     onPressed:
                         logs.isEmpty ? null : () => _exportLoginAuditPdf(logs),
@@ -5745,12 +6481,17 @@ class _AdminUsersTabState extends State<AdminUsersTab> {
             stream: FirebaseFirestore.instance.collection('users').snapshots(),
             builder: (context, snap) {
               if (!snap.hasData) return const CircularProgressIndicator();
+              final orgUsers = snap.data!.docs.where((doc) {
+                final u = doc.data() as ExpenseRecord;
+                if (u['role'] == 'super_admin') return false;
+                return docMatchesOrg(u, OrganizationSession.currentOrgId);
+              }).toList();
               return ListView.builder(
                 shrinkWrap: true,
                 physics: const NeverScrollableScrollPhysics(),
-                itemCount: snap.data!.docs.length,
+                itemCount: orgUsers.length,
                 itemBuilder: (context, i) {
-                  final userDoc = snap.data!.docs[i];
+                  final userDoc = orgUsers[i];
                   final u = userDoc.data() as ExpenseRecord;
                   final dept = (u['department'] ?? '').toString();
                   final userName = (u['name'] ?? '').toString();
@@ -6224,13 +6965,23 @@ class ReportExportService {
         bold: true, fillHex: 'E8F5E9'));
     tableRows.writeln('</w:tr>');
 
+    final org = OrganizationSession.currentOrgData;
+    final orgTrust = (org['trustName'] ?? '').toString().trim();
+    final orgName = (org['name'] ?? 'RPAM MANAGER').toString().trim();
+    final orgContactLine = [
+      (org['address'] ?? '').toString().trim(),
+      (org['contact'] ?? '').toString().trim(),
+      (org['email'] ?? '').toString().trim(),
+    ].where((s) => s.isNotEmpty).join(' | ');
+    final orgAff = (org['affiliation'] ?? '').toString().trim();
+
     final documentXml = '''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <w:body>
-    ${para("Shri Baliraja Shikshan Sanstha, Someshwar's", sizeHalfPt: 20, align: 'center', spaceAfter: 40)}
-    ${para('RAMRAO PATIL AYURVED MAHAVIDYALAYA & RUGNALAYA', bold: true, sizeHalfPt: 28, align: 'center', colorHex: '8B0000', spaceAfter: 40)}
-    ${para('BUS STAND ROAD, PURNA-431511 TQ. PURNA DIST. PARBHANI | Mob: 7620515721, 8007002174 | Email: rpampp@gmail.com', sizeHalfPt: 16, align: 'center', colorHex: '444444', spaceAfter: 40)}
-    ${para('1) Recognized by NCISM, New Delhi   |   2) Affiliated to Maharashtra University of Health Sciences, Nashik', sizeHalfPt: 16, align: 'center', colorHex: '444444', spaceAfter: 100)}
+    ${orgTrust.isNotEmpty ? para(orgTrust, sizeHalfPt: 20, align: 'center', spaceAfter: 40) : ''}
+    ${para(orgName.toUpperCase(), bold: true, sizeHalfPt: 28, align: 'center', colorHex: '8B0000', spaceAfter: 40)}
+    ${orgContactLine.isNotEmpty ? para(orgContactLine, sizeHalfPt: 16, align: 'center', colorHex: '444444', spaceAfter: 40) : ''}
+    ${orgAff.isNotEmpty ? para(orgAff, sizeHalfPt: 16, align: 'center', colorHex: '444444', spaceAfter: 100) : ''}
     ${para(title, bold: true, sizeHalfPt: 24, align: 'center', colorHex: '1B5E20', spaceAfter: 80)}
     ${para('Date: ${DateFormat('dd/MM/yyyy').format(DateTime.now())}   |   Period: $period   |   Department: $department   |   Category: $category', bold: true, sizeHalfPt: 18, align: 'center', spaceAfter: 60)}
     ${para('Entries: ${data.length}   |   Total Claimed: Rs.${totalClaimed.toStringAsFixed(0)}   |   Total Paid: Rs.${totalPaid.toStringAsFixed(0)}   |   Pending: Rs.${totalPending.toStringAsFixed(0)}', bold: true, sizeHalfPt: 18, align: 'center', colorHex: '1B5E20', spaceAfter: 140)}
@@ -6510,25 +7261,33 @@ class _ReportPreviewScreenState extends State<ReportPreviewScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              const Text(
-                "Shri Baliraja Shikshan Sanstha, Someshwar's",
+              if ((OrganizationSession.currentOrgData['trustName'] ?? '')
+                  .toString()
+                  .trim()
+                  .isNotEmpty)
+                Text(
+                  OrganizationSession.currentOrgData['trustName'].toString(),
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(fontSize: 11, color: Colors.black54),
+                ),
+              Text(
+                OrganizationSession.orgName.toUpperCase(),
                 textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 11, color: Colors.black54),
-              ),
-              const Text(
-                'RAMRAO PATIL AYURVED MAHAVIDYALAYA & RUGNALAYA',
-                textAlign: TextAlign.center,
-                style: TextStyle(
+                style: const TextStyle(
                   fontSize: 14,
                   fontWeight: FontWeight.bold,
                   color: Color(0xFF8B0000),
                 ),
               ),
-              const Text(
-                'Purna-431511, Dist. Parbhani • Recognized by NCISM & Affiliated to MUHS Nashik',
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 10, color: Colors.black54),
-              ),
+              if ((OrganizationSession.currentOrgData['address'] ?? '')
+                  .toString()
+                  .trim()
+                  .isNotEmpty)
+                Text(
+                  OrganizationSession.currentOrgData['address'].toString(),
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(fontSize: 10, color: Colors.black54),
+                ),
               const Divider(height: 18),
               Text(
                 '${widget.title} (${_format == ReportFormat.excel ? 'Excel .xlsx' : 'Word .docx'} Preview)',
@@ -6846,6 +7605,9 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
 
     return docs.where((doc) {
       final d = doc.data() as ExpenseRecord;
+      if (!docMatchesOrg(d, OrganizationSession.currentOrgId)) {
+        return false;
+      }
       if (_selectedDept != 'All' && d['department'] != _selectedDept) {
         return false;
       }
@@ -7114,6 +7876,9 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
                                 final List<String> depts = <String>[
                                   'All',
                                   ...(snap.data?.docs
+                                          .where((doc) => docMatchesOrg(
+                                              doc.data() as ExpenseRecord,
+                                              OrganizationSession.currentOrgId))
                                           .map((d) => d['name'].toString())
                                           .toList() ??
                                       <String>[]),
@@ -7426,7 +8191,14 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
 // ==================== ACCOUNTANT SCREEN (4 TABS WITH ONE-TOUCH DASHBOARD) ====================
 class AccountantHomeScreen extends StatefulWidget {
   final ExpenseRecord userData;
-  const AccountantHomeScreen({super.key, required this.userData});
+  final String? orgId;
+  final Map<String, dynamic>? orgData;
+  const AccountantHomeScreen({
+    super.key,
+    required this.userData,
+    this.orgId,
+    this.orgData,
+  });
 
   @override
   State<AccountantHomeScreen> createState() => _AccountantHomeScreenState();
@@ -7446,6 +8218,9 @@ class _AccountantHomeScreenState extends State<AccountantHomeScreen> {
     final photoUrl = (widget.userData['photoUrl'] ?? '').toString();
     final userName = (widget.userData['name'] ?? 'Accounts').toString();
     final dept = (widget.userData['department'] ?? 'Accounts').toString();
+    final orgShort =
+        (widget.orgData?['shortName'] ?? OrganizationSession.shortName)
+            .toString();
 
     final pages = [
       AccountantDashboardAndBillsTab(onNavigateToTab: _navigateToTab),
@@ -7493,7 +8268,7 @@ class _AccountantHomeScreenState extends State<AccountantHomeScreen> {
                     ),
                   ),
                   Text(
-                    'RPAM Accounts • $userName',
+                    '$orgShort Accounts • $userName',
                     overflow: TextOverflow.ellipsis,
                     style:
                         const TextStyle(fontSize: 11, color: Colors.black54),
@@ -7937,7 +8712,10 @@ class _AccountantDashboardAndBillsTabState
         if (!snap.hasData) {
           return const Center(child: CircularProgressIndicator());
         }
-        final docs = List<QueryDocumentSnapshot>.from(snap.data!.docs);
+        final docs = List<QueryDocumentSnapshot>.from(snap.data!.docs)
+            .where((doc) => docMatchesOrg(
+                doc.data() as ExpenseRecord, OrganizationSession.currentOrgId))
+            .toList();
         docs.sort((a, b) {
           final aTs = (a.data() as ExpenseRecord)['createdAt'] as Timestamp?;
           final bTs = (b.data() as ExpenseRecord)['createdAt'] as Timestamp?;
@@ -8607,6 +9385,7 @@ class BulkExcelService {
       }
       for (final doc in snap.docs) {
         final d = doc.data();
+        if (!docMatchesOrg(d, OrganizationSession.currentOrgId)) continue;
         sheet.appendRow([
           xl.TextCellValue((d['name'] ?? '').toString()),
           xl.TextCellValue(formatDateTime(d['createdAt'] as Timestamp?)),
@@ -8663,6 +9442,8 @@ class BulkExcelService {
       }
       for (final doc in snap.docs) {
         final u = doc.data();
+        if (u['role'] == 'super_admin') continue;
+        if (!docMatchesOrg(u, OrganizationSession.currentOrgId)) continue;
         sheet.appendRow([
           xl.TextCellValue((u['name'] ?? '').toString()),
           xl.TextCellValue((u['email'] ?? '').toString()),
@@ -8699,17 +9480,21 @@ class BulkExcelService {
 
     onProgress?.call('Reading existing records from database...', 0.05);
 
+    final activeOrgId = OrganizationSession.currentOrgId;
+
     final existingDeptSnap =
         await FirebaseFirestore.instance.collection('departments').get();
     final existingDepts = <String>{
       for (final doc in existingDeptSnap.docs)
-        (doc.data()['name'] ?? '').toString().trim().toLowerCase(),
+        if (docMatchesOrg(doc.data(), activeOrgId))
+          (doc.data()['name'] ?? '').toString().trim().toLowerCase(),
     };
 
     final existingCatSnap =
         await FirebaseFirestore.instance.collection('categories').get();
     final existingCats = <String>{
-      for (final c in mergeCategories(existingCatSnap)) c.toLowerCase(),
+      for (final c in mergeCategories(existingCatSnap, orgId: activeOrgId))
+        c.toLowerCase(),
     };
 
     final existingUsersSnap =
@@ -8778,6 +9563,7 @@ class BulkExcelService {
           continue;
         }
         await FirebaseFirestore.instance.collection('departments').add({
+          'orgId': activeOrgId,
           'name': name,
           'createdAt': FieldValue.serverTimestamp(),
         });
@@ -8805,6 +9591,7 @@ class BulkExcelService {
           continue;
         }
         await FirebaseFirestore.instance.collection('categories').add({
+          'orgId': activeOrgId,
           'name': name,
           'createdAt': FieldValue.serverTimestamp(),
         });
@@ -8897,6 +9684,7 @@ class BulkExcelService {
             final assignedDept = dept.isNotEmpty ? dept : 'General';
             if (!existingDepts.contains(assignedDept.toLowerCase())) {
               await FirebaseFirestore.instance.collection('departments').add({
+                'orgId': activeOrgId,
                 'name': assignedDept,
                 'createdAt': FieldValue.serverTimestamp(),
               });
@@ -8920,6 +9708,7 @@ class BulkExcelService {
                   .collection('users')
                   .doc(cred.user!.uid)
                   .set({
+                'orgId': activeOrgId,
                 'uid': cred.user!.uid,
                 'name': name,
                 'email': email,
@@ -9533,6 +10322,7 @@ class _AdminDeleteEntriesTabState extends State<AdminDeleteEntriesTab> {
         for (final doc in chunk) {
           final original = doc.data() as ExpenseRecord;
           batch.set(db.collection('deleted_expenses').doc(doc.id), {
+            'orgId': OrganizationSession.currentOrgId,
             'originalId': doc.id,
             'originalData': original,
             'title': original['title'] ?? '',
@@ -9757,7 +10547,10 @@ class _AdminDeleteEntriesTabState extends State<AdminDeleteEntriesTab> {
         if (!snap.hasData) {
           return const Center(child: CircularProgressIndicator());
         }
-        final allDocs = snap.data!.docs;
+        final allDocs = snap.data!.docs
+            .where((doc) => docMatchesOrg(
+                doc.data() as ExpenseRecord, OrganizationSession.currentOrgId))
+            .toList();
         int pendingCnt = 0;
         int approvedCnt = 0;
         for (final doc in allDocs) {
@@ -9962,7 +10755,10 @@ class _AdminDeleteEntriesTabState extends State<AdminDeleteEntriesTab> {
         if (!snap.hasData) {
           return const Center(child: CircularProgressIndicator());
         }
-        final docs = snap.data!.docs;
+        final docs = snap.data!.docs
+            .where((doc) => docMatchesOrg(
+                doc.data() as ExpenseRecord, OrganizationSession.currentOrgId))
+            .toList();
         if (docs.isEmpty) {
           return const Center(
             child: Text('Deleted Archive is empty.'),
@@ -10162,7 +10958,8 @@ class AppBackupService {
       baseDir = await getExternalStorageDirectory();
     } catch (_) {}
     baseDir ??= await getApplicationDocumentsDirectory();
-    final dir = Directory('${baseDir.path}/RPAM_Backups');
+    final orgFolder = _sanitizeFilePart(OrganizationSession.currentOrgId);
+    final dir = Directory('${baseDir.path}/RPAM_Backups/$orgFolder');
     if (!await dir.exists()) {
       await dir.create(recursive: true);
     }
@@ -10295,6 +11092,7 @@ class AppBackupService {
     int deletedCount = 0;
     int totalDocs = 0;
 
+    final activeOrgId = OrganizationSession.currentOrgId;
     final db = FirebaseFirestore.instance;
     for (final col in backedUpCollections) {
       onProgress?.call('Backing up "$col"...');
@@ -10304,9 +11102,13 @@ class AppBackupService {
       final colUpserts = <String, dynamic>{};
 
       for (final doc in snap.docs) {
+        final rawData = doc.data();
+        if (col != 'app_config' && !docMatchesOrg(rawData, activeOrgId)) {
+          continue;
+        }
+        if (col == 'users' && rawData['role'] == 'super_admin') continue;
         totalDocs++;
-        final serialized =
-            _serializeValue(doc.data()) as Map<String, dynamic>;
+        final serialized = _serializeValue(rawData) as Map<String, dynamic>;
         final fp = _fingerprintDoc(serialized);
         currentColHashes[doc.id] = fp;
         if (isFull || prevColHashes[doc.id] != fp) {
@@ -10333,6 +11135,8 @@ class AppBackupService {
     final payload = <String, dynamic>{
       'formatVersion': 1,
       'app': 'RPAM MANAGER',
+      'orgId': activeOrgId,
+      'orgName': OrganizationSession.orgName,
       'backupId': backupId,
       'type': isFull ? 'full' : 'incremental',
       'trigger': trigger,
@@ -10384,12 +11188,14 @@ class AppBackupService {
     try {
       final cloudDoc = <String, dynamic>{
         ...meta.toJson(),
+        'orgId': activeOrgId,
+        'orgName': OrganizationSession.orgName,
         'createdBy': FirebaseAuth.instance.currentUser?.email ?? 'admin',
         'createdAt': FieldValue.serverTimestamp(),
         'hasCloudPayload': encoded.length < 650000,
         if (encoded.length < 650000) 'payloadJson': encoded,
       };
-      await db.collection('app_backups').doc(backupId).set(cloudDoc);
+      await db.collection('app_backups').doc('${activeOrgId}_$backupId').set(cloudDoc);
     } catch (_) {}
 
     return meta;
@@ -11120,7 +11926,11 @@ class _AdminBackupRestoreTabState extends State<AdminBackupRestoreTab> {
               if (!snap.hasData) {
                 return const Center(child: CircularProgressIndicator());
               }
-              final docs = snap.data!.docs;
+              final docs = snap.data!.docs
+                  .where((doc) => docMatchesOrg(
+                      doc.data() as ExpenseRecord,
+                      OrganizationSession.currentOrgId))
+                  .toList();
               if (docs.isEmpty) {
                 return const Card(
                   child: Padding(
@@ -11175,6 +11985,1630 @@ class _AdminBackupRestoreTabState extends State<AdminBackupRestoreTab> {
                 },
               );
             },
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+
+// ==================== SUPER ADMIN CONSOLE (MULTI-COLLEGE SAAS) ====================
+class SuperAdminHomeScreen extends StatefulWidget {
+  final ExpenseRecord superAdminData;
+  const SuperAdminHomeScreen({super.key, required this.superAdminData});
+
+  @override
+  State<SuperAdminHomeScreen> createState() => _SuperAdminHomeScreenState();
+}
+
+class _SuperAdminHomeScreenState extends State<SuperAdminHomeScreen> {
+  int _tabIndex = 0;
+  String _searchQuery = '';
+  String _statusFilter = 'All';
+  final TextEditingController _searchCtrl = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(ensureDefaultOrganizationExists());
+  }
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _logout() async {
+    OrganizationSession.resetToDefault();
+    await FirebaseAuth.instance.signOut();
+  }
+
+  String _generateOrgId(String collegeName) {
+    final slug = collegeName
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9]+'), '_')
+        .replaceAll(RegExp(r'^_+|_+$'), '');
+    final prefix = slug.isEmpty
+        ? 'college'
+        : (slug.length > 22 ? slug.substring(0, 22) : slug);
+    final suffix = DateTime.now().millisecondsSinceEpoch.toString().substring(7);
+    return '${prefix}_$suffix';
+  }
+
+  String _defaultShortName(String collegeName) {
+    final words = collegeName
+        .trim()
+        .split(RegExp(r'\s+'))
+        .where((w) => w.isNotEmpty)
+        .toList();
+    if (words.isEmpty) return 'COLLEGE MANAGER';
+    final initials = words
+        .take(4)
+        .map((w) => w[0].toUpperCase())
+        .join();
+    return '$initials MANAGER';
+  }
+
+  Future<bool> _createCollegeAdminAccount({
+    required String orgId,
+    required String orgName,
+    required String adminName,
+    required String email,
+    required String password,
+  }) async {
+    FirebaseApp? tempApp;
+    try {
+      tempApp = await Firebase.initializeApp(
+        name: 'TempSuperAdminCreate_${DateTime.now().millisecondsSinceEpoch}',
+        options: Firebase.app().options,
+      );
+      final cred = await FirebaseAuth.instanceFor(app: tempApp)
+          .createUserWithEmailAndPassword(
+        email: email.trim(),
+        password: password.trim(),
+      );
+      final newUid = cred.user!.uid;
+
+      await FirebaseFirestore.instance.collection('users').doc(newUid).set({
+        'name': adminName.trim(),
+        'email': email.trim(),
+        'role': 'admin',
+        'department': 'Admin Office',
+        'orgId': orgId,
+        'createdBySuperAdmin': true,
+        'createdAt': FieldValue.serverTimestamp(),
+      });
+
+      final existingDepts = await FirebaseFirestore.instance
+          .collection('departments')
+          .where('name', isEqualTo: 'Admin Office')
+          .get();
+      final hasAdminOffice = existingDepts.docs.any(
+        (d) => docMatchesOrg(d.data(), orgId),
+      );
+      if (!hasAdminOffice) {
+        await FirebaseFirestore.instance.collection('departments').add({
+          'name': 'Admin Office',
+          'orgId': orgId,
+          'createdAt': FieldValue.serverTimestamp(),
+        });
+      }
+
+      await FirebaseFirestore.instance
+          .collection('organizations')
+          .doc(orgId)
+          .set({
+        'adminCreated': true,
+        'adminEmail': email.trim(),
+        'adminName': adminName.trim(),
+        'updatedAt': FieldValue.serverTimestamp(),
+      }, SetOptions(merge: true));
+
+      await tempApp.delete();
+      tempApp = null;
+      return true;
+    } catch (e) {
+      if (tempApp != null) {
+        try {
+          await tempApp.delete();
+        } catch (_) {}
+      }
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Failed to create admin for $orgName: $e'),
+            backgroundColor: Colors.red,
+          ),
+        );
+      }
+      return false;
+    }
+  }
+
+  Future<void> _openCollegeAdminDashboard(
+    String orgId,
+    Map<String, dynamic> orgData,
+  ) async {
+    final orgName = (orgData['name'] ?? orgId).toString();
+    bool hasAdmin = orgData['adminCreated'] == true;
+    if (!hasAdmin) {
+      try {
+        final adminSnap = await FirebaseFirestore.instance
+            .collection('users')
+            .where('role', isEqualTo: 'admin')
+            .get();
+        hasAdmin = adminSnap.docs.any((d) => docMatchesOrg(d.data(), orgId));
+        if (hasAdmin) {
+          await FirebaseFirestore.instance
+              .collection('organizations')
+              .doc(orgId)
+              .set({'adminCreated': true}, SetOptions(merge: true));
+        }
+      } catch (_) {}
+    }
+
+    if (!mounted) return;
+
+    if (!hasAdmin) {
+      final created = await _showCreateFirstAdminDialog(
+        orgId: orgId,
+        orgName: orgName,
+        isFirstAdmin: true,
+      );
+      if (created != true || !mounted) return;
+      final refreshed = await FirebaseFirestore.instance
+          .collection('organizations')
+          .doc(orgId)
+          .get();
+      if (refreshed.exists && refreshed.data() != null) {
+        orgData = <String, dynamic>{...refreshed.data()!, 'orgId': orgId};
+      }
+    }
+
+    OrganizationSession.set(orgId, orgData);
+    if (!mounted) return;
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => AdminHomeScreen(
+          adminData: <String, dynamic>{
+            ...widget.superAdminData,
+            'orgId': orgId,
+          },
+          orgId: orgId,
+          orgData: orgData,
+          isSuperAdminMode: true,
+        ),
+      ),
+    );
+  }
+
+  Future<bool?> _showCreateFirstAdminDialog({
+    required String orgId,
+    required String orgName,
+    bool isFirstAdmin = false,
+  }) async {
+    final nameCtrl = TextEditingController();
+    final emailCtrl = TextEditingController();
+    final passCtrl = TextEditingController();
+    bool saving = false;
+    bool obscure = true;
+
+    return showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setS) => AlertDialog(
+          title: Row(
+            children: [
+              const Icon(Icons.admin_panel_settings_rounded,
+                  color: Color(0xFF1B5E20)),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  isFirstAdmin
+                      ? 'Create First College Admin'
+                      : 'Add College Admin',
+                  style: const TextStyle(fontSize: 17),
+                ),
+              ),
+            ],
+          ),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFE8F5E9),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Text(
+                    isFirstAdmin
+                        ? 'Organization: $orgName\nCreate the first College Admin account. Inside that Admin account, all college users (Employees & Accountants), departments, and expenses will be created.'
+                        : 'Add an Admin account for $orgName.',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: Color(0xFF1B5E20),
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: nameCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Admin Full Name *',
+                    prefixIcon: Icon(Icons.person_outline),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: emailCtrl,
+                  keyboardType: TextInputType.emailAddress,
+                  decoration: const InputDecoration(
+                    labelText: 'Admin Login Email ID *',
+                    prefixIcon: Icon(Icons.email_outlined),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: passCtrl,
+                  obscureText: obscure,
+                  decoration: InputDecoration(
+                    labelText: 'Initial Password (min 6 chars) *',
+                    prefixIcon: const Icon(Icons.lock_outline),
+                    suffixIcon: IconButton(
+                      icon: Icon(
+                          obscure ? Icons.visibility : Icons.visibility_off),
+                      onPressed: () => setS(() => obscure = !obscure),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: saving ? null : () => Navigator.pop(ctx, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton.icon(
+              style: FilledButton.styleFrom(
+                backgroundColor: const Color(0xFF1B5E20),
+              ),
+              onPressed: saving
+                  ? null
+                  : () async {
+                      final name = nameCtrl.text.trim();
+                      final email = emailCtrl.text.trim();
+                      final pass = passCtrl.text.trim();
+                      if (name.isEmpty ||
+                          !email.contains('@') ||
+                          pass.length < 6) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text(
+                              'Please enter a valid Admin Name, Email ID, and Password (at least 6 characters).',
+                            ),
+                            backgroundColor: Colors.red,
+                          ),
+                        );
+                        return;
+                      }
+                      setS(() => saving = true);
+                      final ok = await _createCollegeAdminAccount(
+                        orgId: orgId,
+                        orgName: orgName,
+                        adminName: name,
+                        email: email,
+                        password: pass,
+                      );
+                      setS(() => saving = false);
+                      if (ok && ctx.mounted) {
+                        Navigator.pop(ctx, true);
+                        if (mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text(
+                                'College Admin created ($email). Opening organization dashboard...',
+                              ),
+                              backgroundColor: Colors.green,
+                            ),
+                          );
+                        }
+                      }
+                    },
+              icon: saving
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Colors.white,
+                      ),
+                    )
+                  : const Icon(Icons.check_circle_outline),
+              label: Text(saving ? 'Creating...' : 'Create Admin'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showAddOrEditCollegeDialog({
+    String? existingOrgId,
+    Map<String, dynamic>? existingData,
+  }) async {
+    final isEdit = existingOrgId != null && existingData != null;
+    final nameCtrl =
+        TextEditingController(text: (existingData?['name'] ?? '').toString());
+    final shortCtrl = TextEditingController(
+        text: (existingData?['shortName'] ?? '').toString());
+    final trustCtrl = TextEditingController(
+        text: (existingData?['trustName'] ?? '').toString());
+    final addrCtrl = TextEditingController(
+        text: (existingData?['address'] ?? '').toString());
+    final contactCtrl = TextEditingController(
+        text: (existingData?['contact'] ?? '').toString());
+    final emailCtrl =
+        TextEditingController(text: (existingData?['email'] ?? '').toString());
+    final affiliationCtrl = TextEditingController(
+        text: (existingData?['affiliation'] ?? '').toString());
+    final refCtrl =
+        TextEditingController(text: (existingData?['refNo'] ?? '').toString());
+
+    String logoUrl = (existingData?['logoUrl'] ?? '').toString();
+    String initialPlan = 'trial';
+    bool createAdminNow = !isEdit;
+    final adminNameCtrl = TextEditingController();
+    final adminEmailCtrl = TextEditingController();
+    final adminPassCtrl = TextEditingController();
+    bool uploadingLogo = false;
+    bool saving = false;
+
+    await showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setS) => AlertDialog(
+          title: Row(
+            children: [
+              Icon(
+                isEdit
+                    ? Icons.edit_note_rounded
+                    : Icons.add_business_rounded,
+                color: const Color(0xFF1B5E20),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  isEdit ? 'Edit College Details' : 'Register New College',
+                  style: const TextStyle(fontSize: 17),
+                ),
+              ),
+            ],
+          ),
+          content: SizedBox(
+            width: double.maxFinite,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  TextField(
+                    controller: nameCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'College / Organization Full Name *',
+                      prefixIcon: Icon(Icons.account_balance_outlined),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: shortCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'App Display Title (e.g. ABC MANAGER)',
+                      prefixIcon: Icon(Icons.badge_outlined),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: trustCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Trust / Society Name (Letterhead)',
+                      prefixIcon: Icon(Icons.groups_outlined),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: addrCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'College Address',
+                      prefixIcon: Icon(Icons.location_on_outlined),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: contactCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Phone / Mobile Contact',
+                      prefixIcon: Icon(Icons.phone_outlined),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: emailCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Official Email / Website',
+                      prefixIcon: Icon(Icons.language_outlined),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: affiliationCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Affiliation / Recognition Line',
+                      prefixIcon: Icon(Icons.verified_outlined),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: refCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Letterhead Ref No Prefix',
+                      prefixIcon: Icon(Icons.tag_outlined),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      if (logoUrl.isNotEmpty)
+                        Padding(
+                          padding: const EdgeInsets.only(right: 10),
+                          child: ClipOval(
+                            child: Image.network(
+                              logoUrl,
+                              width: 44,
+                              height: 44,
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, __, ___) =>
+                                  const Icon(Icons.account_balance, size: 36),
+                            ),
+                          ),
+                        ),
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: uploadingLogo
+                              ? null
+                              : () async {
+                                  final picker = ImagePicker();
+                                  final picked = await picker.pickImage(
+                                    source: ImageSource.gallery,
+                                    imageQuality: 85,
+                                  );
+                                  if (picked == null) return;
+                                  setS(() => uploadingLogo = true);
+                                  final uploaded = await compressAndUploadImage(
+                                    File(picked.path),
+                                    prefix: 'org_logo',
+                                    maxDim: 512,
+                                  );
+                                  setS(() {
+                                    uploadingLogo = false;
+                                    if (uploaded != null) logoUrl = uploaded;
+                                  });
+                                },
+                          icon: uploadingLogo
+                              ? const SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                      strokeWidth: 2),
+                                )
+                              : const Icon(Icons.image_outlined),
+                          label: Text(
+                            uploadingLogo
+                                ? 'Uploading Logo...'
+                                : (logoUrl.isEmpty
+                                    ? 'Upload College Logo (Optional)'
+                                    : 'Change College Logo'),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (!isEdit) ...[
+                    const Divider(height: 24),
+                    const Text(
+                      'Initial Subscription Package',
+                      style: TextStyle(
+                        fontWeight: FontWeight.bold,
+                        fontSize: 13.5,
+                        color: Color(0xFF1B5E20),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    DropdownButtonFormField<String>(
+                      value: initialPlan,
+                      decoration: const InputDecoration(
+                        labelText: 'Select Plan',
+                        prefixIcon: Icon(Icons.workspace_premium_outlined),
+                      ),
+                      items: const [
+                        DropdownMenuItem(
+                          value: 'trial',
+                          child: Text('1-Day Free Trial (Recommended First)'),
+                        ),
+                        DropdownMenuItem(
+                          value: 'yearly',
+                          child: Text('Yearly Package (365 Days)'),
+                        ),
+                      ],
+                      onChanged: (v) {
+                        if (v != null) setS(() => initialPlan = v);
+                      },
+                    ),
+                    const SizedBox(height: 10),
+                    CheckboxListTile(
+                      contentPadding: EdgeInsets.zero,
+                      value: createAdminNow,
+                      onChanged: (v) => setS(() => createAdminNow = v ?? false),
+                      title: const Text(
+                        'Create First College Admin Now',
+                        style: TextStyle(
+                            fontWeight: FontWeight.bold, fontSize: 13.5),
+                      ),
+                      subtitle: const Text(
+                        'Uncheck to create the first Admin later when opening this college.',
+                        style: TextStyle(fontSize: 11.5),
+                      ),
+                    ),
+                    if (createAdminNow) ...[
+                      TextField(
+                        controller: adminNameCtrl,
+                        decoration: const InputDecoration(
+                          labelText: 'First Admin Full Name *',
+                          prefixIcon: Icon(Icons.person_outline),
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      TextField(
+                        controller: adminEmailCtrl,
+                        keyboardType: TextInputType.emailAddress,
+                        decoration: const InputDecoration(
+                          labelText: 'First Admin Email ID *',
+                          prefixIcon: Icon(Icons.email_outlined),
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      TextField(
+                        controller: adminPassCtrl,
+                        obscureText: true,
+                        decoration: const InputDecoration(
+                          labelText: 'First Admin Password (min 6 chars) *',
+                          prefixIcon: Icon(Icons.lock_outline),
+                        ),
+                      ),
+                    ],
+                  ],
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: saving ? null : () => Navigator.pop(ctx),
+              child: const Text('Cancel'),
+            ),
+            FilledButton.icon(
+              style: FilledButton.styleFrom(
+                backgroundColor: const Color(0xFF1B5E20),
+              ),
+              onPressed: saving
+                  ? null
+                  : () async {
+                      final collegeName = nameCtrl.text.trim();
+                      if (collegeName.isEmpty) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text('Please enter the College Name.'),
+                            backgroundColor: Colors.red,
+                          ),
+                        );
+                        return;
+                      }
+                      if (!isEdit && createAdminNow) {
+                        if (adminNameCtrl.text.trim().isEmpty ||
+                            !adminEmailCtrl.text.trim().contains('@') ||
+                            adminPassCtrl.text.trim().length < 6) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                              content: Text(
+                                'Please enter valid First Admin Name, Email ID, and Password (min 6 chars).',
+                              ),
+                              backgroundColor: Colors.red,
+                            ),
+                          );
+                          return;
+                        }
+                      }
+
+                      setS(() => saving = true);
+                      try {
+                        final orgId = isEdit
+                            ? existingOrgId
+                            : _generateOrgId(collegeName);
+                        final shortName = shortCtrl.text.trim().isNotEmpty
+                            ? shortCtrl.text.trim()
+                            : _defaultShortName(collegeName);
+                        final now = DateTime.now();
+
+                        final payload = <String, dynamic>{
+                          'orgId': orgId,
+                          'name': collegeName,
+                          'shortName': shortName,
+                          'trustName': trustCtrl.text.trim(),
+                          'address': addrCtrl.text.trim(),
+                          'contact': contactCtrl.text.trim(),
+                          'email': emailCtrl.text.trim(),
+                          'affiliation': affiliationCtrl.text.trim(),
+                          'refNo': refCtrl.text.trim(),
+                          'logoUrl': logoUrl,
+                          'updatedAt': FieldValue.serverTimestamp(),
+                        };
+
+                        if (!isEdit) {
+                          final expiry = initialPlan == 'yearly'
+                              ? now.add(const Duration(days: 365))
+                              : now.add(const Duration(days: 1));
+                          payload.addAll({
+                            'planType': initialPlan,
+                            'isActive': true,
+                            'adminCreated': false,
+                            'trialStartedAt': Timestamp.fromDate(now),
+                            'subscriptionStartsAt': Timestamp.fromDate(now),
+                            'subscriptionExpiresAt': Timestamp.fromDate(expiry),
+                            'createdAt': FieldValue.serverTimestamp(),
+                          });
+                        }
+
+                        await FirebaseFirestore.instance
+                            .collection('organizations')
+                            .doc(orgId)
+                            .set(payload, SetOptions(merge: true));
+
+                        if (!isEdit && createAdminNow) {
+                          await _createCollegeAdminAccount(
+                            orgId: orgId,
+                            orgName: collegeName,
+                            adminName: adminNameCtrl.text.trim(),
+                            email: adminEmailCtrl.text.trim(),
+                            password: adminPassCtrl.text.trim(),
+                          );
+                        }
+
+                        if (ctx.mounted) Navigator.pop(ctx);
+                        if (mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text(
+                                isEdit
+                                    ? 'College details updated.'
+                                    : 'College "$collegeName" registered (${initialPlan == 'trial' ? '1-Day Free Trial' : 'Yearly Package'})!',
+                              ),
+                              backgroundColor: Colors.green,
+                            ),
+                          );
+                        }
+                      } catch (e) {
+                        setS(() => saving = false);
+                        if (mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text('Failed to save college: $e'),
+                              backgroundColor: Colors.red,
+                            ),
+                          );
+                        }
+                      }
+                    },
+              icon: saving
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Colors.white,
+                      ),
+                    )
+                  : const Icon(Icons.save_outlined),
+              label: Text(
+                  saving ? 'Saving...' : (isEdit ? 'Save Changes' : 'Register')),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _renewYearlyPackage(
+    String orgId,
+    Map<String, dynamic> orgData,
+  ) async {
+    final now = DateTime.now();
+    final sub = SubscriptionStatus.fromOrgData(orgData);
+    final baseDate =
+        (sub.expiresAt != null && sub.expiresAt!.isAfter(now))
+            ? sub.expiresAt!
+            : now;
+    final newExpiry = baseDate.add(const Duration(days: 365));
+
+    await FirebaseFirestore.instance
+        .collection('organizations')
+        .doc(orgId)
+        .set({
+      'planType': 'yearly',
+      'isActive': true,
+      'subscriptionStartsAt': Timestamp.fromDate(now),
+      'subscriptionExpiresAt': Timestamp.fromDate(newExpiry),
+      'lastRenewedAt': FieldValue.serverTimestamp(),
+      'updatedAt': FieldValue.serverTimestamp(),
+    }, SetOptions(merge: true));
+
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Yearly Package activated for ${orgData['name']} until ${DateFormat('dd MMM yyyy').format(newExpiry)}!',
+          ),
+          backgroundColor: Colors.green,
+        ),
+      );
+    }
+  }
+
+  Future<void> _showSubscriptionDialog(
+    String orgId,
+    Map<String, dynamic> orgData,
+  ) async {
+    final orgName = (orgData['name'] ?? orgId).toString();
+    final sub = SubscriptionStatus.fromOrgData(orgData);
+    final customDaysCtrl = TextEditingController(text: '10');
+    bool busy = false;
+
+    await showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setS) => AlertDialog(
+          title: Row(
+            children: [
+              const Icon(Icons.workspace_premium_rounded,
+                  color: Color(0xFF1B5E20)),
+              const SizedBox(width: 8),
+              const Expanded(
+                child: Text(
+                  'Manage Subscription',
+                  style: TextStyle(fontSize: 17),
+                ),
+              ),
+            ],
+          ),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  orgName,
+                  style: const TextStyle(
+                      fontWeight: FontWeight.bold, fontSize: 14.5),
+                ),
+                const SizedBox(height: 6),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: sub.isExpired
+                        ? Colors.red.shade50
+                        : (sub.showCountdownWarning
+                            ? Colors.orange.shade50
+                            : Colors.green.shade50),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: sub.isExpired
+                          ? Colors.red.shade300
+                          : (sub.showCountdownWarning
+                              ? Colors.orange.shade300
+                              : Colors.green.shade300),
+                    ),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Status: ${sub.shortBadge}',
+                        style: TextStyle(
+                          fontWeight: FontWeight.bold,
+                          color: sub.isExpired
+                              ? Colors.red.shade800
+                              : (sub.showCountdownWarning
+                                  ? Colors.orange.shade900
+                                  : Colors.green.shade900),
+                        ),
+                      ),
+                      if (sub.expiresAt != null)
+                        Text(
+                          'Expires: ${DateFormat('dd MMM yyyy, hh:mm a').format(sub.expiresAt!)}',
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 14),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.icon(
+                    style: FilledButton.styleFrom(
+                      backgroundColor: const Color(0xFF1B5E20),
+                    ),
+                    onPressed: busy
+                        ? null
+                        : () async {
+                            setS(() => busy = true);
+                            await _renewYearlyPackage(orgId, orgData);
+                            if (ctx.mounted) Navigator.pop(ctx);
+                          },
+                    icon: const Icon(Icons.verified_rounded),
+                    label: const Text('Activate / Renew Yearly (+365 Days)'),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton.icon(
+                    onPressed: busy
+                        ? null
+                        : () async {
+                            setS(() => busy = true);
+                            final now = DateTime.now();
+                            await FirebaseFirestore.instance
+                                .collection('organizations')
+                                .doc(orgId)
+                                .set({
+                              'planType': 'trial',
+                              'isActive': true,
+                              'trialStartedAt': Timestamp.fromDate(now),
+                              'subscriptionExpiresAt': Timestamp.fromDate(
+                                  now.add(const Duration(days: 1))),
+                              'updatedAt': FieldValue.serverTimestamp(),
+                            }, SetOptions(merge: true));
+                            if (ctx.mounted) Navigator.pop(ctx);
+                            if (mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: Text(
+                                      '1-Day Free Trial started for $orgName.'),
+                                  backgroundColor: Colors.orange.shade800,
+                                ),
+                              );
+                            }
+                          },
+                    icon: const Icon(Icons.hourglass_top_rounded),
+                    label: const Text('Start / Reset 1-Day Free Trial'),
+                  ),
+                ),
+                const Divider(height: 22),
+                const Text(
+                  'Set Custom Days Remaining',
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5),
+                ),
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: customDaysCtrl,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(
+                          isDense: true,
+                          labelText: 'Days (e.g. 10, 5, 365)',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    ElevatedButton(
+                      onPressed: busy
+                          ? null
+                          : () async {
+                              final days =
+                                  int.tryParse(customDaysCtrl.text.trim());
+                              if (days == null || days < 0) return;
+                              setS(() => busy = true);
+                              final now = DateTime.now();
+                              final target = days == 0
+                                  ? now.subtract(const Duration(minutes: 1))
+                                  : now.add(Duration(days: days));
+                              await FirebaseFirestore.instance
+                                  .collection('organizations')
+                                  .doc(orgId)
+                                  .set({
+                                'planType': days <= 1 ? 'trial' : 'yearly',
+                                'isActive': true,
+                                'subscriptionExpiresAt':
+                                    Timestamp.fromDate(target),
+                                'updatedAt': FieldValue.serverTimestamp(),
+                              }, SetOptions(merge: true));
+                              if (ctx.mounted) Navigator.pop(ctx);
+                              if (mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(
+                                    content: Text(days == 0
+                                        ? 'Marked $orgName as expired.'
+                                        : 'Updated $orgName expiry to $days day(s) from now.'),
+                                    backgroundColor: const Color(0xFF1B5E20),
+                                  ),
+                                );
+                              }
+                            },
+                      child: const Text('Apply'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                SizedBox(
+                  width: double.infinity,
+                  child: TextButton.icon(
+                    style: TextButton.styleFrom(
+                      foregroundColor:
+                          sub.isActive ? Colors.red : Colors.green.shade800,
+                    ),
+                    onPressed: busy
+                        ? null
+                        : () async {
+                            setS(() => busy = true);
+                            await FirebaseFirestore.instance
+                                .collection('organizations')
+                                .doc(orgId)
+                                .set({
+                              'isActive': !sub.isActive,
+                              'updatedAt': FieldValue.serverTimestamp(),
+                            }, SetOptions(merge: true));
+                            if (ctx.mounted) Navigator.pop(ctx);
+                          },
+                    icon: Icon(sub.isActive
+                        ? Icons.block_rounded
+                        : Icons.check_circle_outline),
+                    label: Text(sub.isActive
+                        ? 'Suspend Organization Access'
+                        : 'Reactivate Organization Access'),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Close'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildStatPill(String label, int count, Color color) {
+    return Expanded(
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 6),
+        decoration: BoxDecoration(
+          color: color.withValues(alpha: 0.10),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: color.withValues(alpha: 0.35)),
+        ),
+        child: Column(
+          children: [
+            Text(
+              '$count',
+              style: TextStyle(
+                fontWeight: FontWeight.bold,
+                fontSize: 17,
+                color: color,
+              ),
+            ),
+            const SizedBox(height: 2),
+            Text(
+              label,
+              textAlign: TextAlign.center,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 10.5,
+                fontWeight: FontWeight.w600,
+                color: color,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCollegeLogoAvatar(String logoUrl) {
+    if (logoUrl.isNotEmpty) {
+      return ClipOval(
+        child: Image.network(
+          logoUrl,
+          width: 46,
+          height: 46,
+          fit: BoxFit.cover,
+          errorBuilder: (_, __, ___) => const CircleAvatar(
+            radius: 23,
+            backgroundColor: Color(0xFFE8F5E9),
+            child: Icon(Icons.account_balance_rounded,
+                color: Color(0xFF1B5E20)),
+          ),
+        ),
+      );
+    }
+    return const CircleAvatar(
+      radius: 23,
+      backgroundColor: Color(0xFFE8F5E9),
+      child: Icon(Icons.account_balance_rounded, color: Color(0xFF1B5E20)),
+    );
+  }
+
+  Widget _buildCollegesTab(List<Map<String, dynamic>> orgs) {
+    int yearlyCount = 0;
+    int trialCount = 0;
+    int expiringCount = 0;
+    int expiredCount = 0;
+
+    for (final o in orgs) {
+      final sub = SubscriptionStatus.fromOrgData(o);
+      if (sub.isExpired) {
+        expiredCount++;
+      } else {
+        if (sub.planType == 'trial') {
+          trialCount++;
+        } else {
+          yearlyCount++;
+        }
+        if (sub.showCountdownWarning) expiringCount++;
+      }
+    }
+
+    final q = _searchQuery.trim().toLowerCase();
+    final filtered = orgs.where((o) {
+      final sub = SubscriptionStatus.fromOrgData(o);
+      if (_statusFilter == 'Trial' && (sub.isExpired || sub.planType != 'trial')) {
+        return false;
+      }
+      if (_statusFilter == 'Yearly' &&
+          (sub.isExpired || sub.planType != 'yearly')) {
+        return false;
+      }
+      if (_statusFilter == 'Expiring <=10d' && !sub.showCountdownWarning) {
+        return false;
+      }
+      if (_statusFilter == 'Expired' && !sub.isExpired) {
+        return false;
+      }
+      if (q.isEmpty) return true;
+      final hay =
+          '${o['name'] ?? ''} ${o['shortName'] ?? ''} ${o['adminEmail'] ?? ''} ${o['address'] ?? ''}'
+              .toLowerCase();
+      return hay.contains(q);
+    }).toList();
+
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 12, 12, 6),
+          child: Row(
+            children: [
+              _buildStatPill('Colleges', orgs.length, const Color(0xFF1B5E20)),
+              const SizedBox(width: 6),
+              _buildStatPill('Yearly', yearlyCount, Colors.teal.shade700),
+              const SizedBox(width: 6),
+              _buildStatPill('1-Day Trial', trialCount, Colors.blue.shade700),
+              const SizedBox(width: 6),
+              _buildStatPill('<=10d Alert', expiringCount, Colors.orange.shade800),
+              const SizedBox(width: 6),
+              _buildStatPill('Expired', expiredCount, Colors.red.shade700),
+            ],
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+          child: Row(
+            children: [
+              Expanded(
+                flex: 3,
+                child: TextField(
+                  controller: _searchCtrl,
+                  onChanged: (v) => setState(() => _searchQuery = v),
+                  decoration: InputDecoration(
+                    isDense: true,
+                    hintText: 'Search college, admin email...',
+                    prefixIcon: const Icon(Icons.search, size: 18),
+                    suffixIcon: _searchQuery.isNotEmpty
+                        ? IconButton(
+                            icon: const Icon(Icons.clear, size: 18),
+                            onPressed: () {
+                              _searchCtrl.clear();
+                              setState(() => _searchQuery = '');
+                            },
+                          )
+                        : null,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                flex: 2,
+                child: DropdownButtonFormField<String>(
+                  value: _statusFilter,
+                  isDense: true,
+                  decoration: InputDecoration(
+                    isDense: true,
+                    contentPadding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                  ),
+                  items: const [
+                    DropdownMenuItem(value: 'All', child: Text('All')),
+                    DropdownMenuItem(value: 'Trial', child: Text('1-Day Trial')),
+                    DropdownMenuItem(value: 'Yearly', child: Text('Yearly')),
+                    DropdownMenuItem(
+                        value: 'Expiring <=10d', child: Text('<=10d Alert')),
+                    DropdownMenuItem(value: 'Expired', child: Text('Expired')),
+                  ],
+                  onChanged: (v) {
+                    if (v != null) setState(() => _statusFilter = v);
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
+        Expanded(
+          child: filtered.isEmpty
+              ? const Center(
+                  child: Text(
+                    'No matching colleges found.\nTap "+ Add College" to register one.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: Colors.grey),
+                  ),
+                )
+              : ListView.builder(
+                  padding: const EdgeInsets.fromLTRB(12, 4, 12, 84),
+                  itemCount: filtered.length,
+                  itemBuilder: (context, index) {
+                    final org = filtered[index];
+                    final orgId = org['orgId'].toString();
+                    final orgName = (org['name'] ?? orgId).toString();
+                    final shortName =
+                        (org['shortName'] ?? 'RPAM MANAGER').toString();
+                    final logoUrl = (org['logoUrl'] ?? '').toString();
+                    final adminCreated = org['adminCreated'] == true;
+                    final adminEmail = (org['adminEmail'] ?? '').toString();
+                    final sub = SubscriptionStatus.fromOrgData(org);
+
+                    final badgeColor = sub.isExpired
+                        ? Colors.red.shade700
+                        : (sub.showCountdownWarning
+                            ? Colors.orange.shade800
+                            : const Color(0xFF1B5E20));
+
+                    return Card(
+                      margin: const EdgeInsets.symmetric(vertical: 6),
+                      elevation: 2,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                        side: BorderSide(
+                          color: badgeColor.withValues(alpha: 0.28),
+                        ),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                _buildCollegeLogoAvatar(logoUrl),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        orgName,
+                                        style: const TextStyle(
+                                          fontWeight: FontWeight.bold,
+                                          fontSize: 14.5,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        'Title: $shortName • ID: $orgId',
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          color: Colors.grey.shade700,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                IconButton(
+                                  tooltip: 'Edit College Details',
+                                  icon: const Icon(Icons.edit_outlined,
+                                      size: 20),
+                                  onPressed: () => _showAddOrEditCollegeDialog(
+                                    existingOrgId: orgId,
+                                    existingData: org,
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 8),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 6,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 8, vertical: 3),
+                                  decoration: BoxDecoration(
+                                    color: badgeColor.withValues(alpha: 0.12),
+                                    borderRadius: BorderRadius.circular(20),
+                                    border: Border.all(
+                                        color:
+                                            badgeColor.withValues(alpha: 0.5)),
+                                  ),
+                                  child: Text(
+                                    sub.shortBadge,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.bold,
+                                      color: badgeColor,
+                                    ),
+                                  ),
+                                ),
+                                if (sub.expiresAt != null)
+                                  Text(
+                                    'Valid till: ${DateFormat('dd MMM yyyy').format(sub.expiresAt!)}',
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      color: Colors.grey.shade700,
+                                    ),
+                                  ),
+                              ],
+                            ),
+                            const SizedBox(height: 6),
+                            Row(
+                              children: [
+                                Icon(
+                                  adminCreated
+                                      ? Icons.verified_user_rounded
+                                      : Icons.warning_amber_rounded,
+                                  size: 16,
+                                  color: adminCreated
+                                      ? Colors.green.shade700
+                                      : Colors.orange.shade800,
+                                ),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Text(
+                                    adminCreated
+                                        ? (adminEmail.isNotEmpty
+                                            ? 'College Admin: $adminEmail'
+                                            : 'College Admin Active')
+                                        : 'No College Admin created yet — tap below to create first Admin',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                      color: adminCreated
+                                          ? Colors.green.shade800
+                                          : Colors.orange.shade900,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const Divider(height: 18),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 6,
+                              children: [
+                                FilledButton.icon(
+                                  style: FilledButton.styleFrom(
+                                    backgroundColor: const Color(0xFF1B5E20),
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 12, vertical: 8),
+                                  ),
+                                  onPressed: () =>
+                                      _openCollegeAdminDashboard(orgId, org),
+                                  icon: Icon(
+                                    adminCreated
+                                        ? Icons.login_rounded
+                                        : Icons.person_add_alt_1_rounded,
+                                    size: 17,
+                                  ),
+                                  label: Text(
+                                    adminCreated
+                                        ? 'Open College Panel'
+                                        : 'Create First Admin & Open',
+                                    style: const TextStyle(fontSize: 12.5),
+                                  ),
+                                ),
+                                OutlinedButton.icon(
+                                  style: OutlinedButton.styleFrom(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 10, vertical: 8),
+                                  ),
+                                  onPressed: () => _showCreateFirstAdminDialog(
+                                    orgId: orgId,
+                                    orgName: orgName,
+                                    isFirstAdmin: !adminCreated,
+                                  ),
+                                  icon: const Icon(
+                                      Icons.admin_panel_settings_outlined,
+                                      size: 17),
+                                  label: const Text('Add Admin',
+                                      style: TextStyle(fontSize: 12.5)),
+                                ),
+                                OutlinedButton.icon(
+                                  style: OutlinedButton.styleFrom(
+                                    foregroundColor: Colors.deepOrange.shade700,
+                                    side: BorderSide(
+                                        color: Colors.deepOrange.shade300),
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 10, vertical: 8),
+                                  ),
+                                  onPressed: () =>
+                                      _showSubscriptionDialog(orgId, org),
+                                  icon: const Icon(
+                                      Icons.workspace_premium_outlined,
+                                      size: 17),
+                                  label: const Text('Subscription',
+                                      style: TextStyle(fontSize: 12.5)),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildSubscriptionsTab(List<Map<String, dynamic>> orgs) {
+    final sorted = List<Map<String, dynamic>>.from(orgs);
+    sorted.sort((a, b) {
+      final sa = SubscriptionStatus.fromOrgData(a);
+      final sb = SubscriptionStatus.fromOrgData(b);
+      final da = sa.isExpired ? -1 : sa.daysRemaining;
+      final db = sb.isExpired ? -1 : sb.daysRemaining;
+      return da.compareTo(db);
+    });
+
+    if (sorted.isEmpty) {
+      return const Center(
+        child: Text('No organizations registered yet.'),
+      );
+    }
+
+    return ListView.builder(
+      padding: const EdgeInsets.fromLTRB(12, 12, 12, 84),
+      itemCount: sorted.length,
+      itemBuilder: (context, index) {
+        final org = sorted[index];
+        final orgId = org['orgId'].toString();
+        final orgName = (org['name'] ?? orgId).toString();
+        final sub = SubscriptionStatus.fromOrgData(org);
+        final accent = sub.isExpired
+            ? Colors.red.shade700
+            : (sub.showCountdownWarning
+                ? Colors.orange.shade800
+                : const Color(0xFF1B5E20));
+
+        return Card(
+          margin: const EdgeInsets.symmetric(vertical: 6),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+            side: BorderSide(color: accent.withValues(alpha: 0.35)),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(
+                      sub.isExpired
+                          ? Icons.error_outline_rounded
+                          : (sub.showCountdownWarning
+                              ? Icons.timer_outlined
+                              : Icons.verified_rounded),
+                      color: accent,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        orgName,
+                        style: const TextStyle(
+                          fontWeight: FontWeight.bold,
+                          fontSize: 14,
+                        ),
+                      ),
+                    ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 8, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: accent.withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(16),
+                      ),
+                      child: Text(
+                        sub.shortBadge,
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.bold,
+                          color: accent,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  sub.isExpired || sub.showCountdownWarning
+                      ? sub.countdownHeadline
+                      : 'Active Yearly Subscription (${sub.daysRemaining} days remaining).',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: accent,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+                if (sub.expiresAt != null) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    'Expiry Date: ${DateFormat('dd MMM yyyy, hh:mm a').format(sub.expiresAt!)}',
+                    style:
+                        TextStyle(fontSize: 11.5, color: Colors.grey.shade700),
+                  ),
+                ],
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: FilledButton.icon(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: const Color(0xFF1B5E20),
+                        ),
+                        onPressed: () => _renewYearlyPackage(orgId, org),
+                        icon: const Icon(Icons.autorenew_rounded, size: 18),
+                        label: const Text('Renew Yearly (+1 Yr)'),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    OutlinedButton(
+                      onPressed: () => _showSubscriptionDialog(orgId, org),
+                      child: const Text('Options'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final superName =
+        (widget.superAdminData['name'] ?? 'Super Admin').toString();
+
+    return Scaffold(
+      appBar: AppBar(
+        backgroundColor: const Color(0xFF1B5E20),
+        foregroundColor: Colors.white,
+        title: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Super Admin Console',
+              style: TextStyle(fontSize: 16.5, fontWeight: FontWeight.bold),
+            ),
+            Text(
+              'Multi-College SaaS • $superName',
+              style: const TextStyle(fontSize: 11.5, color: Colors.white70),
+            ),
+          ],
+        ),
+        actions: [
+          IconButton(
+            tooltip: 'Register New College',
+            icon: const Icon(Icons.add_business_rounded),
+            onPressed: () => _showAddOrEditCollegeDialog(),
+          ),
+          IconButton(
+            tooltip: 'Logout',
+            icon: const Icon(Icons.logout_rounded),
+            onPressed: _logout,
+          ),
+        ],
+      ),
+      body: StreamBuilder<QuerySnapshot>(
+        stream:
+            FirebaseFirestore.instance.collection('organizations').snapshots(),
+        builder: (context, snap) {
+          if (snap.connectionState == ConnectionState.waiting &&
+              !snap.hasData) {
+            return const Center(child: CircularProgressIndicator());
+          }
+          final orgs = <Map<String, dynamic>>[];
+          if (snap.hasData) {
+            for (final doc in snap.data!.docs) {
+              final raw = doc.data() as ExpenseRecord;
+              orgs.add(<String, dynamic>{...raw, 'orgId': doc.id});
+            }
+          }
+          orgs.sort((a, b) => (a['name'] ?? '')
+              .toString()
+              .compareTo((b['name'] ?? '').toString()));
+
+          return _tabIndex == 0
+              ? _buildCollegesTab(orgs)
+              : _buildSubscriptionsTab(orgs);
+        },
+      ),
+      floatingActionButton: _tabIndex == 0
+          ? FloatingActionButton.extended(
+              backgroundColor: const Color(0xFF1B5E20),
+              foregroundColor: Colors.white,
+              onPressed: () => _showAddOrEditCollegeDialog(),
+              icon: const Icon(Icons.add_business_rounded),
+              label: const Text('Add College'),
+            )
+          : null,
+      bottomNavigationBar: BottomNavigationBar(
+        currentIndex: _tabIndex,
+        selectedItemColor: const Color(0xFF1B5E20),
+        onTap: (i) => setState(() => _tabIndex = i),
+        items: const [
+          BottomNavigationBarItem(
+            icon: Icon(Icons.account_balance_rounded),
+            label: 'Colleges',
+          ),
+          BottomNavigationBarItem(
+            icon: Icon(Icons.workspace_premium_rounded),
+            label: 'Subscriptions',
           ),
         ],
       ),
