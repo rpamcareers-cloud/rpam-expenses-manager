@@ -31,6 +31,9 @@ typedef ExpenseRecord = Map<String, dynamic>;
 
 final GlobalKey<ScaffoldMessengerState> rootScaffoldMessengerKey =
     GlobalKey<ScaffoldMessengerState>();
+final GlobalKey<NavigatorState> rootNavigatorKey = GlobalKey<NavigatorState>();
+
+const Duration appInactivityTimeout = Duration(minutes: 5);
 
 const String cloudinaryCloudName = "gkzl6iaj";
 const String cloudinaryUploadPreset = "lj2fcpqk";
@@ -60,7 +63,25 @@ void main() async {
       cacheSizeBytes: Settings.CACHE_SIZE_UNLIMITED,
     );
   } catch (_) {}
+  await _enforceStartupInactivityLogout();
   runApp(const RpamExpenseApp());
+}
+
+Future<void> _enforceStartupInactivityLogout() async {
+  try {
+    if (FirebaseAuth.instance.currentUser == null) return;
+    final lastMs = await SavedCredentialsHelper.getLastActivityMs();
+    if (lastMs != null) {
+      final elapsed =
+          DateTime.now().difference(DateTime.fromMillisecondsSinceEpoch(lastMs));
+      if (elapsed >= appInactivityTimeout) {
+        await FirebaseAuth.instance.signOut();
+        await SavedCredentialsHelper.clearActivity();
+        return;
+      }
+    }
+    await SavedCredentialsHelper.touchActivity();
+  } catch (_) {}
 }
 
 // ==================== SECURE CREDENTIAL STORAGE ====================
@@ -71,6 +92,30 @@ class SavedCredentialsHelper {
   static const _kEmail = 'rpam_saved_email';
   static const _kPassword = 'rpam_saved_password';
   static const _kRemember = 'rpam_remember_me';
+  static const _kLastActivity = 'rpam_last_activity_ms';
+
+  static Future<void> touchActivity([DateTime? at]) async {
+    try {
+      final ts = (at ?? DateTime.now()).millisecondsSinceEpoch.toString();
+      await _storage.write(key: _kLastActivity, value: ts);
+    } catch (_) {}
+  }
+
+  static Future<int?> getLastActivityMs() async {
+    try {
+      final raw = await _storage.read(key: _kLastActivity);
+      if (raw == null || raw.isEmpty) return null;
+      return int.tryParse(raw);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<void> clearActivity() async {
+    try {
+      await _storage.delete(key: _kLastActivity);
+    } catch (_) {}
+  }
 
   static Future<({String email, String password, bool remember})> load() async {
     try {
@@ -117,7 +162,7 @@ class InactivityWrapper extends StatefulWidget {
   const InactivityWrapper({
     super.key,
     required this.child,
-    this.timeout = const Duration(minutes: 10),
+    this.timeout = appInactivityTimeout,
   });
 
   @override
@@ -126,15 +171,27 @@ class InactivityWrapper extends StatefulWidget {
 
 class _InactivityWrapperState extends State<InactivityWrapper>
     with WidgetsBindingObserver {
-  Timer? _idleTimer;
+  Timer? _watchdogTimer;
+  StreamSubscription<User?>? _authSub;
   DateTime _lastActivity = DateTime.now();
+  DateTime _lastPersistedAt = DateTime.fromMillisecondsSinceEpoch(0);
+  bool _signingOut = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     HardwareKeyboard.instance.addHandler(_onKeyEvent);
-    _recordActivity();
+    _authSub = FirebaseAuth.instance.authStateChanges().listen((user) {
+      if (user != null) {
+        _recordActivity(forcePersist: true);
+      }
+    });
+    _recordActivity(forcePersist: true);
+    _watchdogTimer = Timer.periodic(
+      const Duration(seconds: 15),
+      (_) => _checkInactivity(),
+    );
   }
 
   bool _onKeyEvent(KeyEvent event) {
@@ -142,19 +199,42 @@ class _InactivityWrapperState extends State<InactivityWrapper>
     return false;
   }
 
-  void _recordActivity() {
-    _lastActivity = DateTime.now();
-    _scheduleTimer(widget.timeout);
+  void _recordActivity({bool forcePersist = false}) {
+    final now = DateTime.now();
+    _lastActivity = now;
+    if (FirebaseAuth.instance.currentUser != null &&
+        (forcePersist ||
+            now.difference(_lastPersistedAt) >= const Duration(seconds: 15))) {
+      _lastPersistedAt = now;
+      unawaited(SavedCredentialsHelper.touchActivity(now));
+    }
   }
 
-  void _scheduleTimer(Duration duration) {
-    _idleTimer?.cancel();
-    _idleTimer = Timer(duration, _handleTimeout);
+  Future<void> _checkInactivity({bool checkDisk = false}) async {
+    if (_signingOut || FirebaseAuth.instance.currentUser == null) return;
+    final now = DateTime.now();
+    DateTime reference = _lastActivity;
+    if (checkDisk) {
+      final savedMs = await SavedCredentialsHelper.getLastActivityMs();
+      if (savedMs != null) {
+        final savedDt = DateTime.fromMillisecondsSinceEpoch(savedMs);
+        if (savedDt.isBefore(reference)) {
+          reference = savedDt;
+        }
+      }
+    }
+    if (now.difference(reference) >= widget.timeout) {
+      await _handleTimeout();
+    }
   }
 
   Future<void> _handleTimeout() async {
-    if (FirebaseAuth.instance.currentUser != null) {
+    if (_signingOut || FirebaseAuth.instance.currentUser == null) return;
+    _signingOut = true;
+    try {
       await FirebaseAuth.instance.signOut();
+      await SavedCredentialsHelper.clearActivity();
+      rootNavigatorKey.currentState?.popUntil((route) => route.isFirst);
       rootScaffoldMessengerKey.currentState?.showSnackBar(
         const SnackBar(
           content: Text(
@@ -162,18 +242,21 @@ class _InactivityWrapperState extends State<InactivityWrapper>
           backgroundColor: Colors.orange,
         ),
       );
+    } finally {
+      _signingOut = false;
     }
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
-      final elapsed = DateTime.now().difference(_lastActivity);
-      if (elapsed >= widget.timeout) {
-        _handleTimeout();
-      } else {
-        _scheduleTimer(widget.timeout - elapsed);
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.detached) {
+      if (FirebaseAuth.instance.currentUser != null) {
+        unawaited(SavedCredentialsHelper.touchActivity(_lastActivity));
       }
+    } else if (state == AppLifecycleState.resumed) {
+      unawaited(_checkInactivity(checkDisk: true));
     }
   }
 
@@ -181,7 +264,8 @@ class _InactivityWrapperState extends State<InactivityWrapper>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     HardwareKeyboard.instance.removeHandler(_onKeyEvent);
-    _idleTimer?.cancel();
+    _authSub?.cancel();
+    _watchdogTimer?.cancel();
     super.dispose();
   }
 
@@ -202,26 +286,28 @@ class RpamExpenseApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return InactivityWrapper(
-      timeout: const Duration(minutes: 10),
-      child: MaterialApp(
-        title: 'RPAM Expenses Manager',
-        scaffoldMessengerKey: rootScaffoldMessengerKey,
-        debugShowCheckedModeBanner: false,
-        theme: ThemeData(
-          colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF1B5E20)),
-          useMaterial3: true,
-          scaffoldBackgroundColor: const Color(0xFFF6F8F6),
-          cardTheme: CardThemeData(
-            elevation: 1.5,
-            color: Colors.white,
-            surfaceTintColor: Colors.white,
-            shape:
-                RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-          ),
+    return MaterialApp(
+      title: 'RPAM MANAGER',
+      navigatorKey: rootNavigatorKey,
+      scaffoldMessengerKey: rootScaffoldMessengerKey,
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF1B5E20)),
+        useMaterial3: true,
+        scaffoldBackgroundColor: const Color(0xFFF6F8F6),
+        cardTheme: CardThemeData(
+          elevation: 1.5,
+          color: Colors.white,
+          surfaceTintColor: Colors.white,
+          shape:
+              RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
         ),
-        home: const AuthGate(),
       ),
+      builder: (context, child) => InactivityWrapper(
+        timeout: appInactivityTimeout,
+        child: child ?? const SizedBox.shrink(),
+      ),
+      home: const AuthGate(),
     );
   }
 }
@@ -1246,7 +1332,7 @@ class _AuthGateState extends State<AuthGate> {
       int expectedBytes = 0;
       final deviceAbi = getCurrentAndroidAbi();
       String releaseNotes =
-          'A new version of RPAM Expenses Manager with improvements is available.';
+          'A new version of RPAM MANAGER with improvements is available.';
 
       DocumentSnapshot<Map<String, dynamic>>? cfgDoc;
       try {
@@ -1530,6 +1616,531 @@ class _Logo3DMedallionState extends State<Logo3DMedallion>
   }
 }
 
+// ==================== ANIMATED BAMS MEDICAL & AYURVEDA BACKGROUND ====================
+enum _BamsGraphicType {
+  stethoscope,
+  syringe,
+  ayurvedaLeaf,
+  mortarPestle,
+  capsule,
+  medicineBottle,
+  medicalCross,
+}
+
+class _BamsFloatingItem {
+  final _BamsGraphicType type;
+  final double fx;
+  final double fy;
+  final double size;
+  final double phase;
+  final double driftX;
+  final double driftY;
+  final Color color;
+
+  const _BamsFloatingItem({
+    required this.type,
+    required this.fx,
+    required this.fy,
+    required this.size,
+    required this.phase,
+    required this.driftX,
+    required this.driftY,
+    required this.color,
+  });
+}
+
+class _BamsIconPainter extends CustomPainter {
+  final _BamsGraphicType type;
+  final Color color;
+  const _BamsIconPainter({required this.type, required this.color});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final w = size.width;
+    final h = size.height;
+    final stroke = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = w * 0.065
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+    final fill = Paint()
+      ..color = color.withValues(alpha: color.a * 0.45)
+      ..style = PaintingStyle.fill;
+
+    switch (type) {
+      case _BamsGraphicType.stethoscope:
+        // Earpieces & Y-tube
+        final tube = Path()
+          ..moveTo(w * 0.24, h * 0.14)
+          ..quadraticBezierTo(w * 0.14, h * 0.48, w * 0.42, h * 0.52)
+          ..quadraticBezierTo(w * 0.70, h * 0.48, w * 0.60, h * 0.14);
+        canvas.drawPath(tube, stroke);
+        // Ear tips
+        canvas.drawCircle(Offset(w * 0.24, h * 0.13), w * 0.045, fill);
+        canvas.drawCircle(Offset(w * 0.60, h * 0.13), w * 0.045, fill);
+        // Stem curling to chest-piece
+        final stem = Path()
+          ..moveTo(w * 0.42, h * 0.52)
+          ..cubicTo(w * 0.42, h * 0.88, w * 0.84, h * 0.88, w * 0.82, h * 0.60);
+        canvas.drawPath(stem, stroke);
+        // Chest diaphragm
+        canvas.drawCircle(Offset(w * 0.82, h * 0.56), w * 0.11, fill);
+        canvas.drawCircle(Offset(w * 0.82, h * 0.56), w * 0.11, stroke);
+        break;
+
+      case _BamsGraphicType.syringe:
+        canvas.save();
+        canvas.translate(w * 0.5, h * 0.5);
+        canvas.rotate(-math.pi / 4);
+        canvas.translate(-w * 0.5, -h * 0.5);
+        // Plunger handle
+        canvas.drawLine(Offset(w * 0.10, h * 0.40), Offset(w * 0.10, h * 0.60), stroke);
+        canvas.drawLine(Offset(w * 0.10, h * 0.50), Offset(w * 0.28, h * 0.50), stroke);
+        // Barrel
+        final barrel = RRect.fromRectAndRadius(
+          Rect.fromLTWH(w * 0.28, h * 0.36, w * 0.42, h * 0.28),
+          Radius.circular(w * 0.04),
+        );
+        canvas.drawRRect(barrel, fill);
+        canvas.drawRRect(barrel, stroke);
+        // Graduation ticks
+        for (final t in [0.38, 0.48, 0.58]) {
+          canvas.drawLine(
+            Offset(w * t, h * 0.36),
+            Offset(w * t, h * 0.47),
+            stroke..strokeWidth = w * 0.045,
+          );
+        }
+        stroke.strokeWidth = w * 0.065;
+        // Needle tip & drop
+        canvas.drawLine(Offset(w * 0.70, h * 0.50), Offset(w * 0.92, h * 0.50), stroke);
+        canvas.drawCircle(Offset(w * 0.94, h * 0.56), w * 0.04, fill);
+        canvas.restore();
+        break;
+
+      case _BamsGraphicType.ayurvedaLeaf:
+        // Twin Ayurvedic herbal leaves (Tulsi / Neem style)
+        final leftLeaf = Path()
+          ..moveTo(w * 0.48, h * 0.84)
+          ..quadraticBezierTo(w * 0.08, h * 0.62, w * 0.20, h * 0.22)
+          ..quadraticBezierTo(w * 0.50, h * 0.32, w * 0.48, h * 0.84);
+        final rightLeaf = Path()
+          ..moveTo(w * 0.52, h * 0.84)
+          ..quadraticBezierTo(w * 0.92, h * 0.62, w * 0.80, h * 0.18)
+          ..quadraticBezierTo(w * 0.48, h * 0.30, w * 0.52, h * 0.84);
+        canvas.drawPath(leftLeaf, fill);
+        canvas.drawPath(leftLeaf, stroke);
+        canvas.drawPath(rightLeaf, fill);
+        canvas.drawPath(rightLeaf, stroke);
+        // Midribs
+        canvas.drawLine(Offset(w * 0.48, h * 0.84), Offset(w * 0.26, h * 0.34), stroke);
+        canvas.drawLine(Offset(w * 0.52, h * 0.84), Offset(w * 0.74, h * 0.30), stroke);
+        break;
+
+      case _BamsGraphicType.mortarPestle:
+        // Pestle diagonal rod
+        canvas.drawLine(Offset(w * 0.78, h * 0.16), Offset(w * 0.52, h * 0.52),
+            stroke..strokeWidth = w * 0.09);
+        stroke.strokeWidth = w * 0.065;
+        // Mortar bowl
+        final bowl = Path()
+          ..moveTo(w * 0.16, h * 0.48)
+          ..lineTo(w * 0.84, h * 0.48)
+          ..quadraticBezierTo(w * 0.82, h * 0.82, w * 0.50, h * 0.84)
+          ..quadraticBezierTo(w * 0.18, h * 0.82, w * 0.16, h * 0.48)
+          ..close();
+        canvas.drawPath(bowl, fill);
+        canvas.drawPath(bowl, stroke);
+        // Base foot
+        canvas.drawLine(Offset(w * 0.34, h * 0.86), Offset(w * 0.66, h * 0.86), stroke);
+        // Small herbal leaf poking out
+        final leaf = Path()
+          ..moveTo(w * 0.32, h * 0.46)
+          ..quadraticBezierTo(w * 0.20, h * 0.26, w * 0.42, h * 0.24)
+          ..quadraticBezierTo(w * 0.44, h * 0.38, w * 0.32, h * 0.46);
+        canvas.drawPath(leaf, fill);
+        canvas.drawPath(leaf, stroke);
+        break;
+
+      case _BamsGraphicType.capsule:
+        canvas.save();
+        canvas.translate(w * 0.5, h * 0.5);
+        canvas.rotate(math.pi / 5);
+        canvas.translate(-w * 0.5, -h * 0.5);
+        final rect = Rect.fromLTWH(w * 0.14, h * 0.34, w * 0.72, h * 0.32);
+        final halfRect = Rect.fromLTWH(w * 0.14, h * 0.34, w * 0.36, h * 0.32);
+        canvas.drawRRect(
+          RRect.fromRectAndCorners(
+            halfRect,
+            topLeft: Radius.circular(h * 0.16),
+            bottomLeft: Radius.circular(h * 0.16),
+          ),
+          fill,
+        );
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(rect, Radius.circular(h * 0.16)),
+          stroke,
+        );
+        canvas.drawLine(Offset(w * 0.50, h * 0.34), Offset(w * 0.50, h * 0.66), stroke);
+        canvas.restore();
+        break;
+
+      case _BamsGraphicType.medicineBottle:
+        // Cap & neck
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            Rect.fromLTWH(w * 0.36, h * 0.14, w * 0.28, h * 0.12),
+            Radius.circular(w * 0.04),
+          ),
+          stroke,
+        );
+        // Bottle body
+        final body = RRect.fromRectAndRadius(
+          Rect.fromLTWH(w * 0.24, h * 0.28, w * 0.52, h * 0.58),
+          Radius.circular(w * 0.10),
+        );
+        canvas.drawRRect(body, fill);
+        canvas.drawRRect(body, stroke);
+        // Plus sign on bottle label
+        canvas.drawLine(Offset(w * 0.50, h * 0.45), Offset(w * 0.50, h * 0.69), stroke);
+        canvas.drawLine(Offset(w * 0.38, h * 0.57), Offset(w * 0.62, h * 0.57), stroke);
+        break;
+
+      case _BamsGraphicType.medicalCross:
+        final cross = Path()
+          ..moveTo(w * 0.38, h * 0.16)
+          ..lineTo(w * 0.62, h * 0.16)
+          ..lineTo(w * 0.62, h * 0.38)
+          ..lineTo(w * 0.84, h * 0.38)
+          ..lineTo(w * 0.84, h * 0.62)
+          ..lineTo(w * 0.62, h * 0.62)
+          ..lineTo(w * 0.62, h * 0.84)
+          ..lineTo(w * 0.38, h * 0.84)
+          ..lineTo(w * 0.38, h * 0.62)
+          ..lineTo(w * 0.16, h * 0.62)
+          ..lineTo(w * 0.16, h * 0.38)
+          ..lineTo(w * 0.38, h * 0.38)
+          ..close();
+        canvas.drawPath(cross, fill);
+        canvas.drawPath(cross, stroke);
+        break;
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _BamsIconPainter oldDelegate) =>
+      oldDelegate.type != type || oldDelegate.color != color;
+}
+
+class _EcgPulsePainter extends CustomPainter {
+  final double progress;
+  final Color color;
+  const _EcgPulsePainter({required this.progress, required this.color});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2.0
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+
+    final path = Path();
+    final midY = size.height * 0.5;
+    final cycleW = 130.0;
+    final shift = progress * cycleW;
+
+    path.moveTo(-cycleW + shift, midY);
+    for (double x = -cycleW + shift; x < size.width + cycleW; x += cycleW) {
+      path.lineTo(x + 36, midY);
+      path.lineTo(x + 44, midY - 7);
+      path.lineTo(x + 52, midY);
+      path.lineTo(x + 60, midY + 9);
+      path.lineTo(x + 68, midY - 24);
+      path.lineTo(x + 76, midY + 14);
+      path.lineTo(x + 84, midY);
+      path.lineTo(x + 98, midY - 6);
+      path.lineTo(x + 108, midY);
+      path.lineTo(x + cycleW, midY);
+    }
+    canvas.drawPath(path, paint);
+  }
+
+  @override
+  bool shouldRepaint(covariant _EcgPulsePainter oldDelegate) =>
+      oldDelegate.progress != progress;
+}
+
+class BamsMedicalBackground extends StatefulWidget {
+  final Widget child;
+  const BamsMedicalBackground({super.key, required this.child});
+
+  @override
+  State<BamsMedicalBackground> createState() => _BamsMedicalBackgroundState();
+}
+
+class _BamsMedicalBackgroundState extends State<BamsMedicalBackground>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl;
+
+  static const List<_BamsFloatingItem> _items = [
+    _BamsFloatingItem(
+      type: _BamsGraphicType.stethoscope,
+      fx: 0.08,
+      fy: 0.09,
+      size: 62,
+      phase: 0.0,
+      driftX: 8,
+      driftY: 12,
+      color: Color(0x451B5E20),
+    ),
+    _BamsFloatingItem(
+      type: _BamsGraphicType.ayurvedaLeaf,
+      fx: 0.84,
+      fy: 0.08,
+      size: 58,
+      phase: 1.2,
+      driftX: -10,
+      driftY: 10,
+      color: Color(0x482E7D32),
+    ),
+    _BamsFloatingItem(
+      type: _BamsGraphicType.syringe,
+      fx: 0.86,
+      fy: 0.27,
+      size: 52,
+      phase: 2.3,
+      driftX: 9,
+      driftY: -10,
+      color: Color(0x4200695C),
+    ),
+    _BamsFloatingItem(
+      type: _BamsGraphicType.mortarPestle,
+      fx: 0.05,
+      fy: 0.31,
+      size: 54,
+      phase: 3.1,
+      driftX: -7,
+      driftY: 11,
+      color: Color(0x45B27B12),
+    ),
+    _BamsFloatingItem(
+      type: _BamsGraphicType.capsule,
+      fx: 0.09,
+      fy: 0.72,
+      size: 48,
+      phase: 0.8,
+      driftX: 11,
+      driftY: -9,
+      color: Color(0x421565C0),
+    ),
+    _BamsFloatingItem(
+      type: _BamsGraphicType.medicineBottle,
+      fx: 0.85,
+      fy: 0.70,
+      size: 54,
+      phase: 4.0,
+      driftX: -8,
+      driftY: 10,
+      color: Color(0x451B5E20),
+    ),
+    _BamsFloatingItem(
+      type: _BamsGraphicType.ayurvedaLeaf,
+      fx: 0.14,
+      fy: 0.90,
+      size: 54,
+      phase: 2.0,
+      driftX: 9,
+      driftY: -8,
+      color: Color(0x482E7D32),
+    ),
+    _BamsFloatingItem(
+      type: _BamsGraphicType.stethoscope,
+      fx: 0.82,
+      fy: 0.89,
+      size: 58,
+      phase: 5.1,
+      driftX: -9,
+      driftY: -11,
+      color: Color(0x4200695C),
+    ),
+    _BamsFloatingItem(
+      type: _BamsGraphicType.medicalCross,
+      fx: 0.48,
+      fy: 0.05,
+      size: 40,
+      phase: 1.7,
+      driftX: 6,
+      driftY: 8,
+      color: Color(0x38D49B1A),
+    ),
+    _BamsFloatingItem(
+      type: _BamsGraphicType.syringe,
+      fx: 0.48,
+      fy: 0.93,
+      size: 46,
+      phase: 3.6,
+      driftX: -8,
+      driftY: 7,
+      color: Color(0x3E1B5E20),
+    ),
+  ];
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = AnimationController(
+      vsync: this,
+      duration: const Duration(seconds: 9),
+    )..repeat();
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final w = constraints.maxWidth;
+        final h = constraints.maxHeight;
+        return Stack(
+          children: [
+            // Soft Ayurvedic emerald & warm sunlight gradient backdrop
+            const Positioned.fill(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [
+                      Color(0xFFDCF2DF),
+                      Color(0xFFF5FAF5),
+                      Color(0xFFE7F3E8),
+                      Color(0xFFFFF8E1),
+                    ],
+                    stops: [0.0, 0.38, 0.72, 1.0],
+                  ),
+                ),
+              ),
+            ),
+            // Soft ambient glowing orbs
+            Positioned(
+              top: -60,
+              left: -50,
+              child: Container(
+                width: 210,
+                height: 210,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  gradient: RadialGradient(
+                    colors: [
+                      const Color(0xFF43A047).withValues(alpha: 0.22),
+                      Colors.transparent,
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            Positioned(
+              bottom: -70,
+              right: -50,
+              child: Container(
+                width: 230,
+                height: 230,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  gradient: RadialGradient(
+                    colors: [
+                      const Color(0xFFFFB300).withValues(alpha: 0.20),
+                      Colors.transparent,
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            // Animated ECG heartbeat waves & floating medical/Ayurveda icons
+            Positioned.fill(
+              child: IgnorePointer(
+                child: AnimatedBuilder(
+                  animation: _ctrl,
+                  builder: (context, _) {
+                    final t = _ctrl.value;
+                    final tau = t * 2 * math.pi;
+                    return Stack(
+                      children: [
+                        Positioned(
+                          top: h * 0.15,
+                          left: 0,
+                          right: 0,
+                          height: 60,
+                          child: CustomPaint(
+                            painter: _EcgPulsePainter(
+                              progress: t,
+                              color: const Color(0xFF1B5E20)
+                                  .withValues(alpha: 0.14),
+                            ),
+                          ),
+                        ),
+                        Positioned(
+                          bottom: h * 0.08,
+                          left: 0,
+                          right: 0,
+                          height: 60,
+                          child: CustomPaint(
+                            painter: _EcgPulsePainter(
+                              progress: (t + 0.5) % 1.0,
+                              color: const Color(0xFF00695C)
+                                  .withValues(alpha: 0.13),
+                            ),
+                          ),
+                        ),
+                        ..._items.map((item) {
+                          final dx =
+                              math.sin(tau + item.phase) * item.driftX;
+                          final dy =
+                              math.cos(tau + item.phase) * item.driftY;
+                          final rot =
+                              math.sin(tau + item.phase * 1.3) * 0.16;
+                          final scale =
+                              0.94 + 0.08 * math.sin(tau + item.phase);
+                          return Positioned(
+                            left: (w * item.fx - item.size / 2) + dx,
+                            top: (h * item.fy - item.size / 2) + dy,
+                            child: Transform.rotate(
+                              angle: rot,
+                              child: Transform.scale(
+                                scale: scale,
+                                child: CustomPaint(
+                                  size: Size(item.size, item.size),
+                                  painter: _BamsIconPainter(
+                                    type: item.type,
+                                    color: item.color,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          );
+                        }),
+                      ],
+                    );
+                  },
+                ),
+              ),
+            ),
+            widget.child,
+          ],
+        );
+      },
+    );
+  }
+}
+
 // ==================== LOGIN SCREEN ====================
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
@@ -1593,6 +2204,7 @@ class _LoginScreenState extends State<LoginScreen> {
         email: email,
         password: password,
       );
+      unawaited(SavedCredentialsHelper.touchActivity());
       unawaited(
         SavedCredentialsHelper.save(
           email: email,
@@ -1622,18 +2234,7 @@ class _LoginScreenState extends State<LoginScreen> {
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: SystemUiOverlayStyle.dark,
       child: Scaffold(
-        body: Container(
-          decoration: const BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [
-                Color(0xFFE8F5E9),
-                Color(0xFFF6F8F6),
-                Color(0xFFEDF4EE),
-              ],
-            ),
-          ),
+        body: BamsMedicalBackground(
           child: SafeArea(
             child: Center(
               child: SingleChildScrollView(
@@ -1642,11 +2243,13 @@ class _LoginScreenState extends State<LoginScreen> {
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 420),
                   child: Card(
-                    elevation: 6,
+                    elevation: 8,
+                    color: Colors.white.withValues(alpha: 0.94),
+                    surfaceTintColor: Colors.white,
                     shadowColor:
-                        const Color(0xFF1B5E20).withValues(alpha: 0.15),
+                        const Color(0xFF1B5E20).withValues(alpha: 0.18),
                     shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(22),
+                      borderRadius: BorderRadius.circular(24),
                     ),
                     child: Padding(
                       padding: const EdgeInsets.fromLTRB(22, 26, 22, 22),
@@ -1662,21 +2265,21 @@ class _LoginScreenState extends State<LoginScreen> {
                               fit: BoxFit.scaleDown,
                               alignment: Alignment.center,
                               child: Text(
-                                'RPAM Expenses Manager',
+                                'RPAM MANAGER',
                                 textAlign: TextAlign.center,
                                 maxLines: 1,
                                 style: TextStyle(
-                                  fontSize: 23,
-                                  fontWeight: FontWeight.w800,
+                                  fontSize: 25,
+                                  fontWeight: FontWeight.w900,
                                   color: Color(0xFF1B5E20),
-                                  letterSpacing: 0.3,
+                                  letterSpacing: 1.1,
                                 ),
                               ),
                             ),
                           ),
                           const SizedBox(height: 8),
                           Container(
-                            width: 56,
+                            width: 64,
                             height: 3.5,
                             decoration: BoxDecoration(
                               borderRadius: BorderRadius.circular(4),
@@ -1796,7 +2399,7 @@ class _LoginScreenState extends State<LoginScreen> {
                           ),
                           const SizedBox(height: 14),
                           const Text(
-                            'Build v1.0.$currentAppBuild | Auto-logout after 10 min idle',
+                            'Build v1.0.$currentAppBuild | Auto-logout after 5 min idle',
                             style:
                                 TextStyle(fontSize: 11, color: Colors.black45),
                             textAlign: TextAlign.center,
@@ -2957,7 +3560,7 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
                     overflow: TextOverflow.ellipsis,
                   ),
                   Text(
-                    'RPAM Expenses Manager • $adminName',
+                    'RPAM MANAGER • $adminName',
                     style: const TextStyle(fontSize: 11, color: Colors.black54),
                     overflow: TextOverflow.ellipsis,
                   ),
@@ -5297,7 +5900,7 @@ class ReportExportService {
           mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
           children: [
             pw.Text(
-              'RPAM Expenses Manager • Generated ${DateFormat('dd MMM yyyy, hh:mm a').format(DateTime.now())}',
+              'RPAM MANAGER • Generated ${DateFormat('dd MMM yyyy, hh:mm a').format(DateTime.now())}',
               style: const pw.TextStyle(fontSize: 8, color: PdfColors.grey700),
             ),
             pw.Text(
@@ -6170,13 +6773,63 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
   String _filterType = 'Monthly';
   String _selectedDept = 'All';
   String _selectedCategory = 'All';
+  DateTime _fromDate = DateTime(DateTime.now().year, DateTime.now().month, 1);
+  DateTime _toDate = DateTime.now();
   ReportFormat _selectedFormat = ReportFormat.pdf;
   bool _processing = false;
+
+  String get _periodLabel {
+    if (_filterType == 'Custom') {
+      final fmt = DateFormat('dd MMM yyyy');
+      return '${fmt.format(_fromDate)} to ${fmt.format(_toDate)}';
+    }
+    return _filterType;
+  }
+
+  Future<void> _pickDateRange() async {
+    final picked = await showDateRangePicker(
+      context: context,
+      firstDate: DateTime(2020, 1, 1),
+      lastDate: DateTime.now().add(const Duration(days: 365)),
+      initialDateRange: DateTimeRange(start: _fromDate, end: _toDate),
+    );
+    if (picked != null && mounted) {
+      setState(() {
+        _fromDate = picked.start;
+        _toDate = picked.end;
+      });
+    }
+  }
+
+  Future<void> _pickSingleDate({required bool isFrom}) async {
+    final initial = isFrom ? _fromDate : _toDate;
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: initial,
+      firstDate: DateTime(2020, 1, 1),
+      lastDate: DateTime.now().add(const Duration(days: 365)),
+    );
+    if (picked != null && mounted) {
+      setState(() {
+        if (isFrom) {
+          _fromDate = picked;
+          if (_fromDate.isAfter(_toDate)) _toDate = _fromDate;
+        } else {
+          _toDate = picked;
+          if (_toDate.isBefore(_fromDate)) _fromDate = _toDate;
+        }
+      });
+    }
+  }
 
   List<QueryDocumentSnapshot> _filterDocSnapshots(
       List<QueryDocumentSnapshot> docs) {
     final now = DateTime.now();
     final sevenDaysAgo = now.subtract(const Duration(days: 7));
+    final startBoundary =
+        DateTime(_fromDate.year, _fromDate.month, _fromDate.day, 0, 0, 0);
+    final endBoundary =
+        DateTime(_toDate.year, _toDate.month, _toDate.day, 23, 59, 59, 999);
 
     return docs.where((doc) {
       final d = doc.data() as ExpenseRecord;
@@ -6200,13 +6853,15 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
         return dt.year == now.year && dt.month == now.month;
       } else if (_filterType == 'Yearly') {
         return dt.year == now.year;
+      } else if (_filterType == 'Custom') {
+        return !dt.isBefore(startBoundary) && !dt.isAfter(endBoundary);
       }
       return true;
     }).toList();
   }
 
   String _reportTitle() {
-    return '${widget.reportPrefix} - $_filterType Expense Report (Dept: $_selectedDept | Category: $_selectedCategory)';
+    return '${widget.reportPrefix} - $_periodLabel Expense Report (Dept: $_selectedDept | Category: $_selectedCategory)';
   }
 
   String _fileNameFor(ReportFormat fmt) {
@@ -6215,7 +6870,7 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
         : fmt == ReportFormat.excel
             ? 'xlsx'
             : 'docx';
-    return 'RPAM_${_sanitizeFilePart(_filterType)}_${_sanitizeFilePart(_selectedDept)}_${_sanitizeFilePart(_selectedCategory)}_Report.$ext';
+    return 'RPAM_${_sanitizeFilePart(_periodLabel)}_${_sanitizeFilePart(_selectedDept)}_${_sanitizeFilePart(_selectedCategory)}_Report.$ext';
   }
 
   Future<Uint8List> _buildBytes(
@@ -6225,7 +6880,7 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
       case ReportFormat.pdf:
         return ReportExportService.buildPdfBytes(
           title: title,
-          period: _filterType,
+          period: _periodLabel,
           department: _selectedDept,
           category: _selectedCategory,
           data: data,
@@ -6233,7 +6888,7 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
       case ReportFormat.excel:
         return ReportExportService.buildExcelBytes(
           title: title,
-          period: _filterType,
+          period: _periodLabel,
           department: _selectedDept,
           category: _selectedCategory,
           data: data,
@@ -6241,7 +6896,7 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
       case ReportFormat.word:
         return ReportExportService.buildWordDocxBytes(
           title: title,
-          period: _filterType,
+          period: _periodLabel,
           department: _selectedDept,
           category: _selectedCategory,
           data: data,
@@ -6255,7 +6910,7 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
       MaterialPageRoute(
         builder: (_) => ReportPreviewScreen(
           title: _reportTitle(),
-          period: _filterType,
+          period: _periodLabel,
           department: _selectedDept,
           category: _selectedCategory,
           data: data,
@@ -6421,10 +7076,18 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
                                     value: 'Yearly',
                                     child: Text('Yearly (This Year)')),
                                 DropdownMenuItem(
+                                    value: 'Custom',
+                                    child: Text('Date Range')),
+                                DropdownMenuItem(
                                     value: 'All', child: Text('All Time')),
                               ],
-                              onChanged: (v) =>
-                                  setState(() => _filterType = v ?? 'Monthly'),
+                              onChanged: (v) {
+                                final next = v ?? 'Monthly';
+                                setState(() => _filterType = next);
+                                if (next == 'Custom') {
+                                  _pickDateRange();
+                                }
+                              },
                             ),
                           ),
                           const SizedBox(width: 8),
@@ -6465,6 +7128,52 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
                           ),
                         ],
                       ),
+                      if (_filterType == 'Custom') ...[
+                        const SizedBox(height: 8),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: OutlinedButton.icon(
+                                style: OutlinedButton.styleFrom(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 8, vertical: 10),
+                                ),
+                                onPressed: () =>
+                                    _pickSingleDate(isFrom: true),
+                                icon: const Icon(Icons.date_range, size: 16),
+                                label: Text(
+                                  'From: ${DateFormat('dd MMM yy').format(_fromDate)}',
+                                  style: const TextStyle(fontSize: 12),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: OutlinedButton.icon(
+                                style: OutlinedButton.styleFrom(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 8, vertical: 10),
+                                ),
+                                onPressed: () =>
+                                    _pickSingleDate(isFrom: false),
+                                icon: const Icon(Icons.event, size: 16),
+                                label: Text(
+                                  'To: ${DateFormat('dd MMM yy').format(_toDate)}',
+                                  style: const TextStyle(fontSize: 12),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 4),
+                            IconButton.filledTonal(
+                              icon: const Icon(Icons.calendar_month, size: 18),
+                              tooltip: 'Select Date Range',
+                              onPressed: _pickDateRange,
+                            ),
+                          ],
+                        ),
+                      ],
                       const SizedBox(height: 8),
                       StreamBuilder<QuerySnapshot>(
                         stream: FirebaseFirestore.instance
@@ -6507,7 +7216,7 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
                 child: ListTile(
                   dense: true,
                   title: Text(
-                    '$_filterType • $_selectedDept • $_selectedCategory (${filteredData.length} Entries)',
+                    '$_periodLabel • $_selectedDept • $_selectedCategory (${filteredData.length} Entries)',
                     style: const TextStyle(
                         fontWeight: FontWeight.bold, fontSize: 12.5),
                   ),
