@@ -316,10 +316,14 @@ jobs:
           dart run flutter_launcher_icons
           flutter analyze --no-fatal-infos
           mkdir -p build/debug-info
-          flutter build appbundle --release \
-            --obfuscate --split-debug-info=build/debug-info \
-            --build-name=1.0.${{ github.run_number }} \
-            --build-number=${{ github.run_number }}
+          if [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            flutter build appbundle --release \
+              --obfuscate --split-debug-info=build/debug-info \
+              --build-name=1.0.${{ github.run_number }} \
+              --build-number=${{ github.run_number }}
+          else
+            echo "Skipping Play Store .aab bundle on feature branch (incremental patch build)."
+          fi
           flutter build apk --release --split-per-abi \
             --obfuscate --split-debug-info=build/debug-info \
             --build-name=1.0.${{ github.run_number }} \
@@ -363,6 +367,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           NEW_BUILD: ${{ github.run_number }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq bsdiff
@@ -486,6 +491,7 @@ jobs:
               print(f"No previous releases found or API unavailable: {e}")
               releases = []
 
+          max_prev = 2 if os.environ.get("GITHUB_REF_NAME") == "main" else 1
           candidate_releases = []
           for rel in releases:
               if rel.get("draft"):
@@ -500,7 +506,7 @@ jobs:
               assets = rel.get("assets") or []
               if any((a.get("name") or "").endswith(".apk") for a in assets):
                   candidate_releases.append((prev_build, rel))
-              if len(candidate_releases) >= 2:
+              if len(candidate_releases) >= max_prev:
                   break
 
           patch_notes = []
@@ -573,6 +579,7 @@ jobs:
             temp_app/build/patches/*.rpampatch
 
       - name: Upload Full Release Artifacts
+        if: github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@v4
         with:
           name: RPAM-Expenses-Manager-Release

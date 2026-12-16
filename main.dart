@@ -3299,7 +3299,7 @@ class _LoginScreenState extends State<LoginScreen> {
                                 height: 48,
                                 child: FilledButton.icon(
                                   style: FilledButton.styleFrom(
-                                    backgroundColor: Colors.orange.shade700,
+                                    backgroundColor: const Color(0xFF1B5E20),
                                     foregroundColor: Colors.white,
                                   ),
                                   onPressed: _loading ? null : _login,
