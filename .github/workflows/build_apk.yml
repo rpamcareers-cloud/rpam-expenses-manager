@@ -1,7 +1,7 @@
 name: Build RPAM MANAGER Release
 on:
   push:
-    branches: [ main ]
+    branches: [ main, 'feature/**' ]
   workflow_dispatch:
 
 jobs:
@@ -82,6 +82,31 @@ jobs:
           # Verify keystore & alias before building
           keytool -list -keystore android/app/upload-keystore.jks -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" > /dev/null
 
+          mkdir -p android/app/src/main/kotlin/com/rpam/expensesmanager
+          cat << 'EOF' > android/app/src/main/kotlin/com/rpam/expensesmanager/MainActivity.kt
+          package com.rpam.expensesmanager
+
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+
+          class MainActivity: FlutterActivity() {
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  MethodChannel(
+                      flutterEngine.dartExecutor.binaryMessenger,
+                      "com.rpam.expensesmanager/updater"
+                  ).setMethodCallHandler { call, result ->
+                      if (call.method == "getInstalledApkPath") {
+                          result.success(applicationInfo.sourceDir)
+                      } else {
+                          result.notImplemented()
+                      }
+                  }
+              }
+          }
+          EOF
+
           python3 -c '
           import os
           def esc(val):
@@ -123,6 +148,7 @@ jobs:
             open_filex: ^4.5.0
             url_launcher: ^6.3.1
             flutter_secure_storage: ^9.2.2
+            crypto: ^3.0.6
           dev_dependencies:
             flutter_launcher_icons: ^0.14.1
           flutter_launcher_icons:
@@ -171,6 +197,31 @@ jobs:
                       android:value="2" />
               </application>
           </manifest>
+          EOF
+
+          mkdir -p android/app/src/main/kotlin/com/rpam/expensesmanager
+          cat << 'EOF' > android/app/src/main/kotlin/com/rpam/expensesmanager/MainActivity.kt
+          package com.rpam.expensesmanager
+
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+
+          class MainActivity: FlutterActivity() {
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  MethodChannel(
+                      flutterEngine.dartExecutor.binaryMessenger,
+                      "com.rpam.expensesmanager/updater"
+                  ).setMethodCallHandler { call, result ->
+                      if (call.method == "getInstalledApkPath") {
+                          result.success(applicationInfo.sourceDir)
+                      } else {
+                          result.notImplemented()
+                      }
+                  }
+              }
+          }
           EOF
 
           python3 -c '
@@ -298,28 +349,230 @@ jobs:
           X64_MB=$(awk "BEGIN {printf \"%.1f\", $(stat -c%s build/app/outputs/flutter-apk/app-x86_64-release.apk)/1048576}")
 
           cat << EOF > release_notes.md
-          ### Compact Per-Device APK Downloads (Build #${{ github.run_number }})
-          The in-app updater automatically downloads only the compact APK for your phone's CPU architecture (~60% smaller than a universal APK):
+          ### Compact Per-Device APK & Incremental Patch Downloads (Build #${{ github.run_number }})
+          The in-app updater automatically downloads only the **tiny incremental `.rpampatch` file** when upgrading from a recent build, or falls back to the compact per-device APK (~60% smaller than a universal APK):
 
           - **arm64-v8a** (Most modern Android phones): \`app-arm64-v8a-release.apk\` (${ARM64_MB} MB)
           - **armeabi-v7a** (Older 32-bit Android phones): \`app-armeabi-v7a-release.apk\` (${ARM32_MB} MB)
           - **x86_64** (Emulators / Chromebooks): \`app-x86_64-release.apk\` (${X64_MB} MB)
           EOF
 
-      - name: Publish Direct APK Release
+      - name: Generate Incremental Delta Patches (RPAMPAT1)
+        working-directory: temp_app
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          NEW_BUILD: ${{ github.run_number }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bsdiff
+          mkdir -p build/patches build/prev_apks
+
+          python3 - << 'PYEOF'
+          import bz2
+          import hashlib
+          import json
+          import os
+          import re
+          import struct
+          import subprocess
+          import urllib.request
+          import zlib
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GITHUB_TOKEN"]
+          new_build = int(os.environ["NEW_BUILD"])
+          abis = ["arm64-v8a", "armeabi-v7a", "x86_64"]
+
+          def offtin(b: bytes, offset: int = 0) -> int:
+              y = b[offset + 7] & 0x7F
+              for i in range(6, -1, -1):
+                  y = (y << 8) | b[offset + i]
+              if b[offset + 7] & 0x80:
+                  y = -y
+              return y
+
+          def verify_rpampatch(old_bytes: bytes, patch_bytes: bytes, expected_new_sha: bytes) -> bool:
+              if len(patch_bytes) < 112 or patch_bytes[:8] != b"RPAMPAT1":
+                  return False
+              old_size, new_size, ctrl_len, diff_len, extra_len = struct.unpack_from("<QQQQQ", patch_bytes, 8)
+              old_sha = patch_bytes[48:80]
+              new_sha = patch_bytes[80:112]
+              if old_size != len(old_bytes) or hashlib.sha256(old_bytes).digest() != old_sha or new_sha != expected_new_sha:
+                  return False
+              pos = 112
+              ctrl = zlib.decompress(patch_bytes[pos:pos + ctrl_len]); pos += ctrl_len
+              diff = zlib.decompress(patch_bytes[pos:pos + diff_len]); pos += diff_len
+              extra = zlib.decompress(patch_bytes[pos:pos + extra_len])
+              out = bytearray(new_size)
+              old_pos = new_pos = ctrl_pos = diff_pos = extra_pos = 0
+              while new_pos < new_size:
+                  add_len = offtin(ctrl, ctrl_pos); ctrl_pos += 8
+                  copy_len = offtin(ctrl, ctrl_pos); ctrl_pos += 8
+                  seek_len = offtin(ctrl, ctrl_pos); ctrl_pos += 8
+                  if add_len > 0:
+                      diff_slice = diff[diff_pos:diff_pos + add_len]
+                      if 0 <= old_pos and old_pos + add_len <= old_size and not any(diff_slice):
+                          out[new_pos:new_pos + add_len] = old_bytes[old_pos:old_pos + add_len]
+                      else:
+                          for i in range(add_len):
+                              ob = old_bytes[old_pos + i] if 0 <= (old_pos + i) < old_size else 0
+                              out[new_pos + i] = (diff_slice[i] + ob) & 0xFF
+                  new_pos += add_len
+                  old_pos += add_len
+                  diff_pos += add_len
+                  out[new_pos:new_pos + copy_len] = extra[extra_pos:extra_pos + copy_len]
+                  new_pos += copy_len
+                  extra_pos += copy_len
+                  old_pos += seek_len
+              return hashlib.sha256(out).digest() == expected_new_sha
+
+          def build_rpampatch(old_path: str, new_path: str, out_patch_path: str) -> tuple[int, int]:
+              raw_bsdiff = out_patch_path + ".bsdiff"
+              subprocess.run(["bsdiff", old_path, new_path, raw_bsdiff], check=True)
+              with open(old_path, "rb") as f:
+                  old_bytes = f.read()
+              with open(new_path, "rb") as f:
+                  new_bytes = f.read()
+              with open(raw_bsdiff, "rb") as f:
+                  raw = f.read()
+              os.remove(raw_bsdiff)
+
+              if raw[:8] != b"BSDIFF40":
+                  raise RuntimeError("Unexpected bsdiff magic header")
+              bz_ctrl_len = offtin(raw, 8)
+              bz_diff_len = offtin(raw, 16)
+              bs_new_size = offtin(raw, 24)
+              if bs_new_size != len(new_bytes):
+                  raise RuntimeError("bsdiff newSize mismatch")
+
+              ctrl_raw = bz2.decompress(raw[32:32 + bz_ctrl_len])
+              diff_raw = bz2.decompress(raw[32 + bz_ctrl_len:32 + bz_ctrl_len + bz_diff_len])
+              extra_raw = bz2.decompress(raw[32 + bz_ctrl_len + bz_diff_len:])
+
+              ctrl_z = zlib.compress(ctrl_raw, 9)
+              diff_z = zlib.compress(diff_raw, 9)
+              extra_z = zlib.compress(extra_raw, 9)
+
+              old_sha = hashlib.sha256(old_bytes).digest()
+              new_sha = hashlib.sha256(new_bytes).digest()
+
+              header = (
+                  b"RPAMPAT1"
+                  + struct.pack("<QQQQQ", len(old_bytes), len(new_bytes), len(ctrl_z), len(diff_z), len(extra_z))
+                  + old_sha
+                  + new_sha
+              )
+              patch_bytes = header + ctrl_z + diff_z + extra_z
+              if not verify_rpampatch(old_bytes, patch_bytes, new_sha):
+                  raise RuntimeError("Self-verification failed for generated patch!")
+
+              with open(out_patch_path, "wb") as f:
+                  f.write(patch_bytes)
+              return len(patch_bytes), len(new_bytes)
+
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/releases?per_page=10",
+              headers={
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.github+json",
+                  "User-Agent": "rpam-patch-builder",
+              },
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  releases = json.loads(resp.read().decode("utf-8"))
+          except Exception as e:
+              print(f"No previous releases found or API unavailable: {e}")
+              releases = []
+
+          candidate_releases = []
+          for rel in releases:
+              if rel.get("draft"):
+                  continue
+              tag = (rel.get("tag_name") or "").strip()
+              m = re.search(r"(\d+)$", tag)
+              if not m:
+                  continue
+              prev_build = int(m.group(1))
+              if prev_build >= new_build:
+                  continue
+              assets = rel.get("assets") or []
+              if any((a.get("name") or "").endswith(".apk") for a in assets):
+                  candidate_releases.append((prev_build, rel))
+              if len(candidate_releases) >= 2:
+                  break
+
+          patch_notes = []
+          for prev_build, rel in candidate_releases:
+              print(f"=== Generating incremental patches from Build #{prev_build} -> Build #{new_build} ===")
+              assets = {a["name"]: a["url"] for a in (rel.get("assets") or [])}
+              for abi in abis:
+                  apk_name = f"app-{abi}-release.apk"
+                  new_apk_path = f"build/app/outputs/flutter-apk/{apk_name}"
+                  if apk_name not in assets or not os.path.exists(new_apk_path):
+                      continue
+                  old_apk_path = f"build/prev_apks/prev_{prev_build}_{apk_name}"
+                  subprocess.run(
+                      [
+                          "curl", "-sSLf",
+                          "-H", f"Authorization: Bearer {token}",
+                          "-H", "Accept: application/octet-stream",
+                          assets[apk_name],
+                          "-o", old_apk_path,
+                      ],
+                      check=True,
+                  )
+
+                  patch_name = f"patch-from-{prev_build}-to-{new_build}-{abi}.rpampatch"
+                  patch_path = f"build/patches/{patch_name}"
+                  patch_size, new_size = build_rpampatch(old_apk_path, new_apk_path, patch_path)
+                  saved_pct = (1.0 - (patch_size / new_size)) * 100.0 if new_size > 0 else 0.0
+                  print(
+                      f"  Verified {patch_name}: {patch_size / 1048576:.2f} MB vs {new_size / 1048576:.2f} MB ({saved_pct:.1f}% smaller)"
+                  )
+                  if patch_size < int(new_size * 0.90):
+                      patch_notes.append(
+                          f"- **Build #{prev_build} → #{new_build} ({abi})**: `{patch_name}` "
+                          f"(**{patch_size / 1048576:.2f} MB** vs {new_size / 1048576:.2f} MB full — **{saved_pct:.0f}% smaller**)"
+                      )
+                  else:
+                      print(f"  Skipping {patch_name} because savings < 10%")
+                      os.remove(patch_path)
+
+          if patch_notes:
+              with open("release_notes.md", "a", encoding="utf-8") as f:
+                  f.write("\n### Incremental Delta Patch Artifacts (Auto-Applied In-App)\n")
+                  for line in patch_notes:
+                      f.write(line + "\n")
+          else:
+              print("No incremental patches generated for this build.")
+          PYEOF
+
+      - name: Publish Direct APK & Patch Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.0.${{ github.run_number }}
           name: RPAM MANAGER v1.0.${{ github.run_number }}
           body_path: temp_app/release_notes.md
+          fail_on_unmatched_files: false
           files: |
             temp_app/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
             temp_app/build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk
             temp_app/build/app/outputs/flutter-apk/app-x86_64-release.apk
+            temp_app/build/patches/*.rpampatch
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Upload Release Artifacts
+      - name: Upload Incremental Patch Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: RPAM-Incremental-Patches-v1.0.${{ github.run_number }}
+          if-no-files-found: ignore
+          path: |
+            temp_app/build/patches/*.rpampatch
+
+      - name: Upload Full Release Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: RPAM-Expenses-Manager-Release

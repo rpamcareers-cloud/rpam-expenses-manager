@@ -2,10 +2,12 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi' show Abi;
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'package:archive/archive.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:excel/excel.dart' as xl;
 import 'package:file_picker/file_picker.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -13,7 +15,7 @@ import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart'
-    show HardwareKeyboard, KeyEvent, SystemUiOverlayStyle, rootBundle;
+    show HardwareKeyboard, KeyEvent, MethodChannel, SystemUiOverlayStyle, rootBundle;
 import 'package:flutter_image_compress/flutter_image_compress.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
@@ -1207,11 +1209,171 @@ String formatBytesToMb(int bytes) {
   return '${mb.toStringAsFixed(1)} MB';
 }
 
-// ==================== IN-APP FAST APK UPDATE DIALOG (SINGLE-STEP INSTALL) ====================
+// ==================== ON-DEVICE INCREMENTAL DELTA PATCHER (RPAMPAT1) ====================
+class RpamDeltaPatcher {
+  static const MethodChannel _channel =
+      MethodChannel('com.rpam.expensesmanager/updater');
+
+  static Future<String?> getInstalledApkPath() async {
+    if (kIsWeb || !Platform.isAndroid) return null;
+    try {
+      final path = await _channel.invokeMethod<String>('getInstalledApkPath');
+      if (path != null && path.isNotEmpty && await File(path).exists()) {
+        return path;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  static Future<void> applyPatchInIsolate({
+    required String oldApkPath,
+    required String patchPath,
+    required String outApkPath,
+  }) async {
+    await Isolate.run(() {
+      _applyPatchSync(
+        oldApkPath: oldApkPath,
+        patchPath: patchPath,
+        outApkPath: outApkPath,
+      );
+    });
+  }
+
+  static int _offtin(Uint8List b, int offset) {
+    int y = b[offset + 7] & 0x7F;
+    for (int i = 6; i >= 0; i--) {
+      y = (y << 8) | b[offset + i];
+    }
+    if ((b[offset + 7] & 0x80) != 0) {
+      y = -y;
+    }
+    return y;
+  }
+
+  static bool _bytesEqual(List<int> a, List<int> b) {
+    if (a.length != b.length) return false;
+    for (int i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
+  static void _applyPatchSync({
+    required String oldApkPath,
+    required String patchPath,
+    required String outApkPath,
+  }) {
+    final oldBytes = File(oldApkPath).readAsBytesSync();
+    final patchBytes = File(patchPath).readAsBytesSync();
+
+    if (patchBytes.length < 112) {
+      throw Exception('Incremental patch file is truncated.');
+    }
+    final magic = ascii.decode(patchBytes.sublist(0, 8), allowInvalid: true);
+    if (magic != 'RPAMPAT1') {
+      throw Exception('Unsupported incremental patch format.');
+    }
+
+    final header = ByteData.sublistView(patchBytes, 0, 112);
+    final oldSize = header.getUint64(8, Endian.little);
+    final newSize = header.getUint64(16, Endian.little);
+    final ctrlCompLen = header.getUint64(24, Endian.little);
+    final diffCompLen = header.getUint64(32, Endian.little);
+    final extraCompLen = header.getUint64(40, Endian.little);
+
+    final expectedOldSha = patchBytes.sublist(48, 80);
+    final expectedNewSha = patchBytes.sublist(80, 112);
+
+    if (oldBytes.length != oldSize) {
+      throw Exception(
+          'Installed APK size (${oldBytes.length}) does not match patch base ($oldSize).');
+    }
+    final actualOldSha = crypto.sha256.convert(oldBytes).bytes;
+    if (!_bytesEqual(actualOldSha, expectedOldSha)) {
+      throw Exception('Installed APK checksum does not match patch base.');
+    }
+
+    int pos = 112;
+    if (pos + ctrlCompLen + diffCompLen + extraCompLen > patchBytes.length) {
+      throw Exception('Incremental patch payload is incomplete.');
+    }
+    final ctrl = Uint8List.fromList(
+      zlib.decode(patchBytes.sublist(pos, pos + ctrlCompLen)),
+    );
+    pos += ctrlCompLen;
+    final diff = Uint8List.fromList(
+      zlib.decode(patchBytes.sublist(pos, pos + diffCompLen)),
+    );
+    pos += diffCompLen;
+    final extra = Uint8List.fromList(
+      zlib.decode(patchBytes.sublist(pos, pos + extraCompLen)),
+    );
+
+    final out = Uint8List(newSize);
+    int oldPos = 0;
+    int newPos = 0;
+    int ctrlPos = 0;
+    int diffPos = 0;
+    int extraPos = 0;
+
+    while (newPos < newSize) {
+      if (ctrlPos + 24 > ctrl.length) {
+        throw Exception('Corrupt patch control stream.');
+      }
+      final addLen = _offtin(ctrl, ctrlPos);
+      ctrlPos += 8;
+      final copyLen = _offtin(ctrl, ctrlPos);
+      ctrlPos += 8;
+      final seekLen = _offtin(ctrl, ctrlPos);
+      ctrlPos += 8;
+
+      if (addLen < 0 ||
+          copyLen < 0 ||
+          newPos + addLen + copyLen > newSize ||
+          diffPos + addLen > diff.length ||
+          extraPos + copyLen > extra.length) {
+        throw Exception('Patch bounds check failed.');
+      }
+
+      for (int i = 0; i < addLen; i++) {
+        final oldIdx = oldPos + i;
+        final ob = (oldIdx >= 0 && oldIdx < oldSize) ? oldBytes[oldIdx] : 0;
+        out[newPos + i] = (diff[diffPos + i] + ob) & 0xFF;
+      }
+      newPos += addLen;
+      oldPos += addLen;
+      diffPos += addLen;
+
+      if (copyLen > 0) {
+        out.setRange(newPos, newPos + copyLen, extra, extraPos);
+        newPos += copyLen;
+        extraPos += copyLen;
+      }
+      oldPos += seekLen;
+    }
+
+    final actualNewSha = crypto.sha256.convert(out).bytes;
+    if (!_bytesEqual(actualNewSha, expectedNewSha)) {
+      throw Exception('Rebuilt APK checksum verification failed.');
+    }
+
+    final tmpOut = File('$outApkPath.patched');
+    tmpOut.writeAsBytesSync(out, flush: true);
+    final finalOut = File(outApkPath);
+    if (finalOut.existsSync()) {
+      finalOut.deleteSync();
+    }
+    tmpOut.renameSync(outApkPath);
+  }
+}
+
+// ==================== IN-APP FAST APK / INCREMENTAL PATCH UPDATE DIALOG ====================
 class AppUpdateDialog extends StatefulWidget {
   final int latestBuild;
   final String downloadUrl;
   final int expectedBytes;
+  final String patchUrl;
+  final int patchBytes;
   final String deviceAbi;
   final String releaseNotes;
 
@@ -1220,6 +1382,8 @@ class AppUpdateDialog extends StatefulWidget {
     required this.latestBuild,
     required this.downloadUrl,
     required this.expectedBytes,
+    this.patchUrl = '',
+    this.patchBytes = 0,
     required this.deviceAbi,
     required this.releaseNotes,
   });
@@ -1230,19 +1394,40 @@ class AppUpdateDialog extends StatefulWidget {
 
 class _AppUpdateDialogState extends State<AppUpdateDialog> {
   bool _downloading = false;
+  bool _patching = false;
   bool _readyToInstall = false;
   double _progress = 0;
   int _totalBytes = 0;
   String _statusText = '';
   String? _errorText;
   String? _downloadedPath;
+  String? _installedApkPath;
   http.Client? _httpClient;
+
+  bool get _canUseIncrementalPatch =>
+      widget.patchUrl.isNotEmpty &&
+      _installedApkPath != null &&
+      _installedApkPath!.isNotEmpty;
 
   @override
   void initState() {
     super.initState();
-    _totalBytes = widget.expectedBytes;
-    _checkCachedApk();
+    _totalBytes =
+        widget.patchBytes > 0 ? widget.patchBytes : widget.expectedBytes;
+    _initUpdateState();
+  }
+
+  Future<void> _initUpdateState() async {
+    final installedPath = await RpamDeltaPatcher.getInstalledApkPath();
+    if (mounted) {
+      setState(() {
+        _installedApkPath = installedPath;
+        _totalBytes = _canUseIncrementalPatch && widget.patchBytes > 0
+            ? widget.patchBytes
+            : widget.expectedBytes;
+      });
+    }
+    await _checkCachedApk();
   }
 
   @override
@@ -1261,9 +1446,10 @@ class _AppUpdateDialogState extends State<AppUpdateDialog> {
       await for (final entity in dir.list()) {
         if (entity is File) {
           final name = entity.path.split(Platform.pathSeparator).last;
-          if (name.startsWith('rpam_update_build_') &&
-              name.endsWith('.apk') &&
-              name != keepName) {
+          if ((name.startsWith('rpam_update_build_') &&
+                  name.endsWith('.apk') &&
+                  name != keepName) ||
+              name.endsWith('.rpampatch')) {
             await entity.delete();
           }
         }
@@ -1286,7 +1472,7 @@ class _AppUpdateDialogState extends State<AppUpdateDialog> {
             _totalBytes = len;
             _progress = 1.0;
             _statusText =
-                'Update already downloaded (${formatBytesToMb(len)}). Tap Install Now.';
+                'Update already ready (${formatBytesToMb(len)}). Tap Install Now.';
           });
         }
       }
@@ -1311,55 +1497,37 @@ class _AppUpdateDialogState extends State<AppUpdateDialog> {
     } else {
       setState(() {
         _statusText =
-            'Installer opened. If Android asked for install permission first, tap Install Now again (already downloaded).';
+            'Installer opened. If Android asked for install permission first, tap Install Now again (already ready).';
       });
     }
   }
 
-  Future<void> _downloadAndInstall() async {
-    if (_readyToInstall && _downloadedPath != null) {
-      await _installApk(_downloadedPath!);
-      return;
+  Future<void> _streamDownloadToFile({
+    required http.Client client,
+    required String url,
+    required int expectedSize,
+    required File destination,
+    required String label,
+  }) async {
+    final partFile = File('${destination.path}.part');
+    if (await partFile.exists()) {
+      await partFile.delete();
     }
-
-    setState(() {
-      _downloading = true;
-      _errorText = null;
-      _progress = 0;
-      _statusText = 'Connecting to update server...';
-    });
-
-    final client = http.Client();
-    _httpClient = client;
     IOSink? sink;
-    File? partFile;
-
     try {
-      final targetFile = await _getTargetApkFile();
-      unawaited(
-        _cleanupOldCachedApks(
-          targetFile.parent,
-          'rpam_update_build_${widget.latestBuild}.apk',
-        ),
-      );
-
-      partFile = File('${targetFile.path}.part');
-      if (await partFile.exists()) {
-        await partFile.delete();
-      }
-
-      final req = http.Request('GET', Uri.parse(widget.downloadUrl));
+      final req = http.Request('GET', Uri.parse(url));
       final streamedRes =
           await client.send(req).timeout(const Duration(seconds: 20));
       if (streamedRes.statusCode != 200) {
         throw Exception('Server returned HTTP ${streamedRes.statusCode}');
       }
 
-      final contentLength = streamedRes.contentLength ?? widget.expectedBytes;
+      final contentLength = streamedRes.contentLength ?? expectedSize;
       if (mounted) {
         setState(() {
-          _totalBytes = contentLength > 0 ? contentLength : widget.expectedBytes;
-          _statusText = 'Downloading compact update...';
+          _totalBytes = contentLength > 0 ? contentLength : expectedSize;
+          _progress = 0;
+          _statusText = 'Downloading $label...';
         });
       }
 
@@ -1382,7 +1550,7 @@ class _AppUpdateDialogState extends State<AppUpdateDialog> {
                 _totalBytes > 0 ? (received / _totalBytes).clamp(0.0, 1.0) : 0.0;
             final pct = (_progress * 100).toStringAsFixed(0);
             _statusText = _totalBytes > 0
-                ? 'Downloading $pct% (${formatBytesToMb(received)} / ${formatBytesToMb(_totalBytes)}) • ${speedMbps.toStringAsFixed(1)} MB/s'
+                ? 'Downloading $label $pct% (${formatBytesToMb(received)} / ${formatBytesToMb(_totalBytes)}) • ${speedMbps.toStringAsFixed(1)} MB/s'
                 : 'Downloaded ${formatBytesToMb(received)} • ${speedMbps.toStringAsFixed(1)} MB/s';
           });
         }
@@ -1392,33 +1560,120 @@ class _AppUpdateDialogState extends State<AppUpdateDialog> {
       await sink.close();
       sink = null;
 
-      if (await targetFile.exists()) {
-        await targetFile.delete();
+      if (await destination.exists()) {
+        await destination.delete();
       }
-      await partFile.rename(targetFile.path);
-      partFile = null;
+      await partFile.rename(destination.path);
+    } catch (_) {
+      try {
+        await sink?.close();
+        if (await partFile.exists()) {
+          await partFile.delete();
+        }
+      } catch (_) {}
+      rethrow;
+    }
+  }
+
+  Future<void> _downloadAndInstall() async {
+    if (_readyToInstall && _downloadedPath != null) {
+      await _installApk(_downloadedPath!);
+      return;
+    }
+
+    setState(() {
+      _downloading = true;
+      _patching = false;
+      _errorText = null;
+      _progress = 0;
+      _statusText = 'Connecting to update server...';
+    });
+
+    final client = http.Client();
+    _httpClient = client;
+
+    try {
+      final targetFile = await _getTargetApkFile();
+      unawaited(
+        _cleanupOldCachedApks(
+          targetFile.parent,
+          'rpam_update_build_${widget.latestBuild}.apk',
+        ),
+      );
+
+      bool builtViaPatch = false;
+      if (_canUseIncrementalPatch) {
+        final patchFile = File(
+            '${targetFile.parent.path}/rpam_patch_build_${widget.latestBuild}.rpampatch');
+        try {
+          await _streamDownloadToFile(
+            client: client,
+            url: widget.patchUrl,
+            expectedSize: widget.patchBytes,
+            destination: patchFile,
+            label: 'incremental patch',
+          );
+          if (mounted) {
+            setState(() {
+              _patching = true;
+              _statusText = 'Applying incremental patch & verifying APK...';
+            });
+          }
+          await RpamDeltaPatcher.applyPatchInIsolate(
+            oldApkPath: _installedApkPath!,
+            patchPath: patchFile.path,
+            outApkPath: targetFile.path,
+          );
+          if (await patchFile.exists()) {
+            await patchFile.delete();
+          }
+          builtViaPatch = true;
+        } catch (patchErr) {
+          try {
+            if (await patchFile.exists()) {
+              await patchFile.delete();
+            }
+          } catch (_) {}
+          if (mounted) {
+            setState(() {
+              _patching = false;
+              _progress = 0;
+              _statusText =
+                  'Patch fallback ($patchErr) — downloading compact APK...';
+            });
+          }
+        }
+      }
+
+      if (!builtViaPatch) {
+        await _streamDownloadToFile(
+          client: client,
+          url: widget.downloadUrl,
+          expectedSize: widget.expectedBytes,
+          destination: targetFile,
+          label: 'compact update',
+        );
+      }
 
       if (!mounted) return;
       setState(() {
         _downloading = false;
+        _patching = false;
         _readyToInstall = true;
         _downloadedPath = targetFile.path;
         _progress = 1.0;
-        _statusText = 'Download complete! Launching installer...';
+        _statusText = builtViaPatch
+            ? 'Incremental patch applied! Launching installer...'
+            : 'Download complete! Launching installer...';
       });
 
       await _installApk(targetFile.path);
     } catch (e) {
-      try {
-        await sink?.close();
-        if (partFile != null && await partFile.exists()) {
-          await partFile.delete();
-        }
-      } catch (_) {}
       if (mounted) {
         setState(() {
           _downloading = false;
-          _errorText = 'Download error: $e';
+          _patching = false;
+          _errorText = 'Update error: $e';
           _statusText = '';
         });
       }
@@ -1430,10 +1685,22 @@ class _AppUpdateDialogState extends State<AppUpdateDialog> {
 
   @override
   Widget build(BuildContext context) {
-    final sizeLabel = formatBytesToMb(_totalBytes);
-    final sizeLine = sizeLabel.isNotEmpty
-        ? 'Compact Size: $sizeLabel (${widget.deviceAbi})'
-        : 'Architecture: ${widget.deviceAbi}';
+    final usePatch = _canUseIncrementalPatch && !_readyToInstall;
+    final activeBytes = usePatch && widget.patchBytes > 0
+        ? widget.patchBytes
+        : _totalBytes;
+    final sizeLabel = formatBytesToMb(activeBytes);
+    final fullLabel = formatBytesToMb(widget.expectedBytes);
+    final savedPct = (usePatch &&
+            widget.patchBytes > 0 &&
+            widget.expectedBytes > widget.patchBytes)
+        ? ((1.0 - (widget.patchBytes / widget.expectedBytes)) * 100).round()
+        : 0;
+    final sizeLine = usePatch && sizeLabel.isNotEmpty
+        ? 'Incremental Patch: $sizeLabel${savedPct > 0 ? ' ($savedPct% smaller than $fullLabel)' : ''}'
+        : (sizeLabel.isNotEmpty
+            ? 'Compact Size: $sizeLabel (${widget.deviceAbi})'
+            : 'Architecture: ${widget.deviceAbi}');
 
     return AlertDialog(
       title: const Row(
@@ -1451,15 +1718,45 @@ class _AppUpdateDialogState extends State<AppUpdateDialog> {
             'Build #${widget.latestBuild} is ready ($sizeLine).',
             style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
           ),
+          if (usePatch) ...[
+            const SizedBox(height: 6),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              decoration: BoxDecoration(
+                color: const Color(0xFFE8F5E9),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: const Color(0xFF81C784)),
+              ),
+              child: const Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.bolt_rounded, size: 15, color: Color(0xFF1B5E20)),
+                  SizedBox(width: 4),
+                  Flexible(
+                    child: Text(
+                      'Fast Incremental Patch Mode Active',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.bold,
+                        color: Color(0xFF1B5E20),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
           const SizedBox(height: 6),
           Text(
             widget.releaseNotes,
             style: const TextStyle(fontSize: 12.5, color: Colors.black87),
           ),
-          if (_downloading || _statusText.isNotEmpty) ...[
+          if (_downloading || _patching || _statusText.isNotEmpty) ...[
             const SizedBox(height: 14),
             LinearProgressIndicator(
-              value: _downloading && _totalBytes <= 0 ? null : _progress,
+              value: _patching || (_downloading && _totalBytes <= 0)
+                  ? null
+                  : _progress,
               minHeight: 8,
               borderRadius: BorderRadius.circular(6),
             ),
@@ -1495,14 +1792,22 @@ class _AppUpdateDialogState extends State<AppUpdateDialog> {
           child: Text(_downloading ? 'Cancel' : 'Later'),
         ),
         FilledButton.icon(
-          icon: Icon(_readyToInstall ? Icons.install_mobile : Icons.download,
-              size: 18),
-          label: Text(_downloading
-              ? 'Downloading...'
-              : _readyToInstall
-                  ? 'Install Now'
-                  : 'Download & Install'),
-          onPressed: _downloading ? null : _downloadAndInstall,
+          icon: Icon(
+            _readyToInstall
+                ? Icons.install_mobile
+                : (usePatch ? Icons.bolt_rounded : Icons.download),
+            size: 18,
+          ),
+          label: Text(_patching
+              ? 'Patching...'
+              : _downloading
+                  ? 'Downloading...'
+                  : _readyToInstall
+                      ? 'Install Now'
+                      : (usePatch
+                          ? 'Download Patch & Install'
+                          : 'Download & Install')),
+          onPressed: (_downloading || _patching) ? null : _downloadAndInstall,
         ),
       ],
     );
@@ -1563,6 +1868,8 @@ class _AuthGateState extends State<AuthGate> {
       int latestBuild = currentAppBuild;
       String downloadUrl = '';
       int expectedBytes = 0;
+      String patchUrl = '';
+      int patchBytes = 0;
       final deviceAbi = getCurrentAndroidAbi();
       String releaseNotes =
           'A new version of RPAM MANAGER with improvements is available.';
@@ -1605,15 +1912,22 @@ class _AuthGateState extends State<AuthGate> {
           if (assets.isNotEmpty) {
             ExpenseRecord? matchedAbiAsset;
             ExpenseRecord? fallbackApkAsset;
+            final expectedPatchName =
+                'patch-from-$currentAppBuild-to-$latestBuild-$deviceAbi.rpampatch'
+                    .toLowerCase();
 
             for (final raw in assets) {
               final asset = raw as ExpenseRecord;
               final name = (asset['name'] ?? '').toString().toLowerCase();
+              if (deviceAbi.isNotEmpty && name == expectedPatchName) {
+                patchUrl = (asset['browser_download_url'] ?? '').toString();
+                patchBytes = ((asset['size'] ?? 0) as num).toInt();
+                continue;
+              }
               if (!name.endsWith('.apk')) continue;
               fallbackApkAsset ??= asset;
               if (deviceAbi.isNotEmpty && name.contains(deviceAbi)) {
                 matchedAbiAsset = asset;
-                break;
               }
             }
 
@@ -1635,6 +1949,8 @@ class _AuthGateState extends State<AuthGate> {
             latestBuild: latestBuild,
             downloadUrl: downloadUrl,
             expectedBytes: expectedBytes,
+            patchUrl: patchUrl,
+            patchBytes: patchBytes,
             deviceAbi: deviceAbi,
             releaseNotes: releaseNotes,
           ),
@@ -2982,6 +3298,10 @@ class _LoginScreenState extends State<LoginScreen> {
                                 width: double.infinity,
                                 height: 48,
                                 child: FilledButton.icon(
+                                  style: FilledButton.styleFrom(
+                                    backgroundColor: Colors.orange.shade700,
+                                    foregroundColor: Colors.white,
+                                  ),
                                   onPressed: _loading ? null : _login,
                                   icon: _loading
                                       ? const SizedBox(
